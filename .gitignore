@@ -1,0 +1,37 @@
+node_modules/
+dist/
+
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+
+.vite-preview*.log
+.rsp1-*.log
+.DS_Store
+Thumbs.db
+
+# Android local and generated build state
+android/.gradle/
+android/.idea/
+android/local.properties
+android/**/build/
+*.apk
+*.aab
+
+# Local outputs, snapshots and receiver recordings
+*.log
+*.obj
+*.exe
+*.dll
+*.bin
+*.iq32
+*.cf32
+*.zip
+*.pem
+*.key
+.env*
+desktop-dist/
+release*/
+.old1/
+src.old/
+perf/ui-audit-*/

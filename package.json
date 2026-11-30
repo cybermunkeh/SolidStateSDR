@@ -1,0 +1,90 @@
+{
+  "name": "solidstatesdr",
+  "productName": "SolidStateSDR",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "android:sync": "npm run build && cap sync android",
+    "android:open": "cap open android",
+    "android:build": "npm run android:sync && cd android && gradlew.bat assembleDebug",
+    "rsp1:build": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\rsp1-direct\\build.ps1",
+    "rsp1:selftest": "tools\\rsp1-direct\\rsp1_direct.exe --selftest",
+    "rsp1:benchmark": "tools\\rsp1-direct\\rsp1_direct.exe --benchmark 16384 100",
+    "esp-sdr:build": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\esp-sdr\\build.ps1",
+    "esp-sdr:check": "node tools/esp-sdr/check-native.mjs COM6",
+    "rsp1:bridge": "node tools/rsp1-bridge.mjs",
+    "preview": "vite preview",
+    "desktop:run": "npm run build && electron .",
+    "desktop:prepare": "esbuild tools/rsp1-bridge.mjs --bundle --platform=node --format=cjs --outfile=desktop-dist/rsp1-bridge.cjs",
+    "desktop:build": "npm run build && npm run desktop:prepare && electron-builder --win portable --x64",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --exclude perf/**",
+    "test:performance": "vitest run --config vitest.performance.config.ts"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8.4.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^8.4.2",
+    "@capacitor/cli": "^8.4.2",
+    "@types/node": "^22.13.5",
+    "@types/react": "^18.3.11",
+    "@types/react-dom": "^18.3.1",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^6.0.3",
+    "electron": "^43.2.0",
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.1",
+    "typescript": "^5.6.3",
+    "vite": "^8.1.5",
+    "vitest": "^3.2.4"
+  },
+  "build": {
+    "appId": "de.fosphor.sdr",
+    "productName": "SolidStateSDR",
+    "compression": "normal",
+    "asar": true,
+    "directories": {
+      "output": "release-exe"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "tools/esp-sdr/esp_sdr.exe",
+        "to": "esp-sdr/esp_sdr.exe"
+      },
+      {
+        "from": "desktop-dist/rsp1-bridge.cjs",
+        "to": "rsp1-bridge.cjs"
+      },
+      {
+        "from": "tools/rsp1-direct",
+        "to": "rsp1-direct",
+        "filter": [
+          "rsp1_direct.exe",
+          "sdrplay_api.dll"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "artifactName": "SolidStateSDR-${version}-portable.${ext}"
+    }
+  }
+}
