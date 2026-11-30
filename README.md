@@ -47,4 +47,4 @@ On Windows, select **ESP-SDR · native USB** and then **Zephyr · WinUSB** or **
 
 Firmware trees, board backups, recordings, compiled applications, local logs and vendor DLLs are not part of this source publication. Firmware foundations: [ESPARGOS esp-sdr](https://github.com/ESPARGOS/esp-sdr) and [esp-sdr-zephyr](https://github.com/cyber-murmel/esp-sdr-zephyr). Stock upstream firmware does not necessarily contain the application-specific TX or high-speed capture extensions. See the [supplementary Windows and hardware notes](docs/windows-legacy.de.md) for the development history and measured limits.
 
-#SDR #SoftwareDefinedRadio #SpectrumAnalyzer #Waterfall #ESP32S3 #SDRplay #WinUSB #Electron #WebGL #DigitalSignalProcessing
+#SDR #SoftwareDefinedRadio #SpectrumAnalyzer #Waterfall #EspSDR #EspSDRZephyr #ESP32S3 #ESPARGOS #ZephyrRTOS #ESPIDF #TXLab #IQStreaming #SDRplay #WinUSB #Electron #WebGL #DigitalSignalProcessing
