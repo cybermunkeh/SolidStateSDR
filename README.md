@@ -2,11 +2,52 @@
 
 **[Download the latest release](https://github.com/cybermunkeh/SolidStateSDR/releases/latest)** · [Practical guide: radio, near-field probes, interference and audio waterfalls](docs/release-1.1.0.md)
 
-Use the Windows application with a local receiver or host the static web build for visitors to analyze their own audio inputs and files. See [Web setup](WEB.md), [EMI Comparison](EMI_COMPARISON.md) and [the measurement procedure](MEASUREMENT_PROCEDURE.md).
+SolidStateSDR is a real-time spectrum analyzer for **audio, radio reception and electromagnetic interference (EMI)**. Use the same spectrum and waterfall to find a hum in a recording, follow a radio transmission or compare the noise produced by two power supplies.
 
-SolidStateSDR is a Windows-first software-defined radio workstation with a GPU-rendered spectrum and waterfall, a native C++ I/Q processing path, and an experimental ESP32-S3 transmit lab. The UI uses React and TypeScript; Electron connects it to hardware through local IPC.
+| What do you want to measure? | What you need | Where to start |
+| --- | --- | --- |
+| Sound, line signals or recordings | Microphone, USB audio interface, line input or audio file | **Audio input** or **Audio file** in the browser or desktop app |
+| Radio signals | SDRplay RSP1 and a suitable antenna | **SDRplay RSP1** in the Windows app |
+| Local interference on a device | RSP1 and a suitable passive near-field probe | **Near field** for locating signals, **EMI Comparison** for repeated tests |
+| Activity around 2.4 GHz | ESP32-S3 with compatible firmware | **ESP-SDR**; transport and capabilities depend on firmware |
 
-## Receiver and transmit support
+## Audio analysis without an SDR
+
+Choose **Audio input → Show devices**, grant access and select a microphone, line input or USB interface. Choose a mono mix or inspect the left and right channels separately. Use **Audio file** to loop a recording and inspect the same passage with different settings. The self-hosted web app processes audio on the visitor’s computer; audio samples are not uploaded to the server.
+
+- **Full range:** survey the available spectrum, read peak and RMS levels in dBFS and locate the strongest visible frequency bin.
+- **Hum:** inspect 0–500 Hz for a 50 or 60 Hz component and its harmonics. Compare a laptop running on battery with the same setup connected to its charger.
+- **Speech:** focus on 0–8 kHz to see how speech changes over time and whether a narrow whine persists through pauses.
+- **Tone:** use a flat-top FFT window to compare steady test-tone amplitudes between channels.
+- **Transients:** use a short FFT window to separate clicks and see whether they recur at regular intervals.
+
+The profile sets the FFT size, window, display range and meter timing. Adjust peak/RMS duration, DC removal and frequency scale as needed. The frequency zoom changes the view, not the meter bandwidth. Check the reported input processing before comparing takes: automatic gain, echo cancellation or noise suppression can change the signal. Digital levels are not calibrated sound pressure levels.
+
+## What the waterfall reveals
+
+The spectrum shows the current distribution of energy across frequency. The waterfall, also called a spectrogram, stacks successive spectra with the newest at the top. Color represents level. A persistent tone draws a vertical line, a short broadband click can leave a horizontal streak, and a changing pitch produces a sloping trace.
+
+For example, two recordings may have similar peak levels while one contains a repeating click and the other a continuous buzz. The waterfall preserves their timing, which a peak-hold curve alone cannot show. Freeze and zoom to inspect an event. Use longer FFT windows to separate nearby tones and shorter windows to resolve timing. Keep the same level and color scales when comparing sources.
+
+## Radio reception
+
+Connect an antenna, select the receiver and tune to a known station. Choose WFM for broadcast FM, AM for AM stations, NFM for narrowband FM, or USB/LSB for single-sideband signals. Set the sample rate for the span you want to observe and the demodulator bandwidth for the station you want to hear. Zooming the display does not increase the captured bandwidth.
+
+Use the waterfall to follow intermittent transmissions, spot neighboring signals or observe frequency drift. If strong stations appear to generate extra lines across the band, increase gain reduction and check whether those lines disappear before attributing them to external interference.
+
+## Near-field probing and repeatable EMI comparisons
+
+**Locate a source.** In the Windows app, use an RSP1 with manual gain and a passive near-field probe. Track a candidate peak, lock its frequency and set a reference. Move the probe over the enclosure, connectors or cable runs while keeping height and orientation consistent. The optional level tone provides feedback while you watch the probe. Record points on the map and export CSV.
+
+**Compare operating states.** Fix the probe in place. Record a background reference and alternate between two conditions, such as a switching supply and a disconnected power bank. Change one variable at a time. Repeat A/B or A/B/A/B to check whether the difference follows the device state. Use multi-state measurements to examine Ethernet or load changes separately.
+
+**Read the result.** Overlay spectra, inspect the differential spectrum and compare waterfall sections. Positive differences indicate more received power in A; negative differences indicate more in B. Review run-to-run variation and overload or missing-data warnings before drawing conclusions. Export figures, PDF reports, CSV and JSON for review.
+
+These are comparative measurements, not an EMC certification test. Probe coupling depends on geometry. A receiver-input voltage estimate is not the voltage on a circuit trace. An RF difference alone does not demonstrate audible distortion.
+
+[Measurement procedure](MEASUREMENT_PROCEDURE.md) · [Calculation methods and limitations](EMI_COMPARISON.md) · [Web hosting and device access](WEB.md)
+
+## Hardware compatibility and experimental features
 
 | Source | Connection | Capabilities and limits |
 | --- | --- | --- |
@@ -19,7 +60,7 @@ USB I/Q rates are not the internal ADC/DAC rate or usable RF bandwidth. Zephyr T
 
 The TX Lab generates tones, AM/FM, ASK/FSK and PSK test signals, displays spectrum, constellation and time-domain plots, and exports CF32 with metadata. It also accepts supported recorded I/Q and compares waveforms using correlation, frequency/phase metrics and EVM. Digital uploads and USB transport were tested without RF. On-air output and physical stop behavior require separate validation; manual TX is for authorized signals in a shielded or conducted laboratory setup. Connection, startup and upload do not initiate transmission.
 
-## Bluetooth Classic Channel Monitor (receive only)
+### Bluetooth Classic Channel Monitor (receive only)
 
 In the desktop app, stop normal RX and open **Channel Monitor**. Select all
 79 channels or one channel, set the minimum interval between tunes and the
@@ -68,4 +109,4 @@ On Windows, select **ESP-SDR · native USB** and then **Zephyr · WinUSB** or **
 
 Firmware trees, board backups, recordings, compiled applications, local logs and vendor DLLs are not part of this source publication. Firmware foundations: [ESPARGOS esp-sdr](https://github.com/ESPARGOS/esp-sdr) and [esp-sdr-zephyr](https://github.com/cyber-murmel/esp-sdr-zephyr). Stock upstream firmware does not necessarily contain the application-specific TX or high-speed capture extensions. See the [supplementary Windows and hardware notes](docs/windows-legacy.de.md) for the development history and measured limits.
 
-#SDR #SoftwareDefinedRadio #SpectrumAnalyzer #Waterfall #EspSDR #EspSDRZephyr #ESP32S3 #ESPARGOS #ZephyrRTOS #ESPIDF #TXLab #IQStreaming #SDRplay #WinUSB #Electron #WebGL #DigitalSignalProcessing
+#AudioAnalysis #Spectrogram #Waterfall #FFT #NearField #EMI #EMC #InterferenceDetection #SDR #SoftwareDefinedRadio #SpectrumAnalyzer #SDRplay #EspSDR #ESP32S3 #WebUSB #DigitalSignalProcessing
