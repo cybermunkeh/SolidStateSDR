@@ -1,4 +1,5 @@
 import { EspSdrControl, EspSdrEvent, Rsp1ConnectionConfig, Rsp1DspControl, Rsp1HardwareControl } from '../types';
+import { openZephyr } from './ZephyrWebUsb';
 import { Rsp1ControlPlane } from './Rsp1ControlPlane';
 import { Rsp1IqDataPlane } from './Rsp1IqDataPlane';
 import { parseRsp1IqFrame } from './Rsp1IqProtocol';
@@ -17,6 +18,7 @@ interface QueuedNativeAudio {
 }
 
 export class Rsp1Source {
+  private stopUsb?: () => Promise<void>;
   private socket: ReceiverTransport | WebSocket | null = null;
   private readonly dataPlane = new Rsp1IqDataPlane();
   private readonly controlPlane = new Rsp1ControlPlane((control) => this.sendHardwareControl(control));
@@ -31,6 +33,7 @@ export class Rsp1Source {
   private nativeAudioOutput = new Float32Array(0);
   private pendingNativeRows = 0;
   private hardwareVersion = 0;
+  currentGainDb?: number;
   onEspEvent: ((event: EspSdrEvent) => void) | null = null;
   private commandId = 0;
   private readonly espCommands = new Map<number, { resolve: (event: EspSdrEvent) => void; reject: (error: Error) => void; timer: number }>();
@@ -50,10 +53,20 @@ export class Rsp1Source {
 
   async connect(connection: Rsp1ConnectionConfig, hardware: Rsp1HardwareControl, dsp: Rsp1DspControl): Promise<void> {
     await this.disconnect();
+    this.currentGainDb = undefined;
     this.intentionalDisconnect = false;
 
     const desktop = window.fosphorNative;
-    if (connection.source === 'esp-sdr' && !desktop) throw new Error('ESP-SDR requires the Fosphor desktop app for direct USB.');
+    if (connection.source === 'esp-sdr' && !desktop) {
+      if (!connection.esp) throw Error('Missing Zephyr controls');
+      this.stopUsb = await openZephyr(connection.esp, this.dataPlane, () => {
+        this.connected = false;
+        this.onConnectionLost?.();
+      });
+      this.connected = true;
+      this.sampleRate = hardware.sampleRate;
+      return;
+    }
     if (connection.source !== 'esp-sdr') await desktop?.ensureRsp1();
     const socket = connection.source === 'esp-sdr' && desktop
       ? new EspDesktopTransport(desktop)
@@ -91,6 +104,10 @@ export class Rsp1Source {
             }
             this.onEspEvent?.(data);
             return;
+          }
+          if (message.type === 'status' && message.message?.startsWith('gain ')) {
+            const gain = Number(message.message.match(/\bcurrGain=([+-]?[\d.]+)/)?.[1]);
+            this.currentGainDb = Number.isFinite(gain) ? gain : undefined;
           }
           if (message.type === 'ready') {
             window.clearTimeout(timeout);
@@ -223,6 +240,9 @@ export class Rsp1Source {
   async disconnect(): Promise<void> {
     this.cancelEspCommands();
     this.intentionalDisconnect = true;
+    const close = this.stopUsb;
+    this.stopUsb = undefined;
+    if (close) await close().catch(() => {});
     this.connected = false;
     this.hardwareVersion = 0;
     this.sampleRate = 0;

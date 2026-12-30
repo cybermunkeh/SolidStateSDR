@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -12,6 +13,16 @@ const helper = process.env.RSP1_HELPER_PATH
   ?? path.join(path.dirname(fileURLToPath(import.meta.url)), 'rsp1-direct', 'rsp1_direct.exe');
 const helperDirectory = path.dirname(helper);
 const espHelper = process.env.ESP_SDR_HELPER_PATH ?? path.join(helperDirectory, '..', 'esp-sdr', 'esp_sdr.exe');
+function rsp1RuntimeEnvironment() {
+  if (process.platform !== 'win32') return process.env;
+  const arch = process.arch === 'ia32' ? 'x86' : process.arch;
+  const roots = [process.env.ProgramW6432, process.env.ProgramFiles, process.env['ProgramFiles(x86)']];
+  const runtime = roots.filter(Boolean).map(root => path.join(root, 'SDRplay', 'API', arch))
+    .find(dir => existsSync(path.join(dir, 'sdrplay_api.dll')));
+  if (!runtime) return process.env;
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'Path';
+  return { ...process.env, [pathKey]: [runtime, process.env[pathKey]].filter(Boolean).join(path.delimiter) };
+}
 const { espArguments } = espConfig;
 function writeEspControl(native, config) {
   if (native?.stdin.writable) native.stdin.write(`E ${espArguments(config).slice(1).join(' ')}\n`);
@@ -19,7 +30,7 @@ function writeEspControl(native, config) {
 const maxWebSocketBacklogBytes = 512 * 1024;
 const nativeFrameMagic = 0x46505352;
 const nativeFrameHeaderBytes = 28;
-const maxNativeFrameBytes = 256 * 1024;
+const maxNativeFrameBytes = 3 * 1024 * 1024;
 
 const server = new WebSocketServer({ host: listenHost, port: listenPort });
 let activeSession = null;
@@ -50,7 +61,7 @@ export const bridgeReady = new Promise((resolve, reject) => {
 
 function stopNative(native) {
   if (!native || native.exitCode !== null) return;
-  native.stdin.end('q\n');
+  if (native.stdin.writable) native.stdin.end('q\n');
   const fallback = setTimeout(() => native.kill(), 2000);
   fallback.unref();
   native.once('close', () => clearTimeout(fallback));
@@ -87,7 +98,8 @@ function nativeArguments(config) {
     String(demodulation.dcRemove === false ? 0 : 1),
     String(demodulation.mode ?? 'wfm'),
     String(Math.round(demodulation.offsetHz ?? 0)),
-    String(Math.max(1, Math.round(demodulation.bandwidthHz ?? 180000)))
+    String(Math.max(1, Math.round(demodulation.bandwidthHz ?? 180000))), dsp.measure ? "1" : "0",
+    config.emi ? "1" : "0", config.emi && config.snapshotIq ? "1" : "0"
   ];
 }
 
@@ -100,7 +112,7 @@ function writeDspControl(native, dsp) {
   if (!native?.stdin.writable || !dsp) return;
   const demodulation = dsp.demodulation ?? {};
   native.stdin.write(
-    `P ${Math.round(dsp.fftSize ?? 16384)} ${dsp.windowFunction ?? 'hann'} ${Number(dsp.minDb ?? -80)} ${Number(dsp.maxDb ?? -10)} ${Math.round(dsp.frequencyShiftHz ?? 0)} ${demodulation.dcRemove === false ? 0 : 1} ${demodulation.mode ?? 'wfm'} ${Math.round(demodulation.offsetHz ?? 0)} ${Math.max(1, Math.round(demodulation.bandwidthHz ?? 180000))}\n`
+    `P ${Math.round(dsp.fftSize ?? 16384)} ${dsp.windowFunction ?? 'hann'} ${Number(dsp.minDb ?? -80)} ${Number(dsp.maxDb ?? -10)} ${Math.round(dsp.frequencyShiftHz ?? 0)} ${demodulation.dcRemove === false ? 0 : 1} ${demodulation.mode ?? 'wfm'} ${Math.round(demodulation.offsetHz ?? 0)} ${Math.max(1, Math.round(demodulation.bandwidthHz ?? 180000))} ${dsp.measure ? 1 : 0}\n`
   );
 }
 
@@ -135,6 +147,7 @@ server.on('connection', (webSocket) => {
       return;
     }
     if (!config || typeof config !== 'object') return;
+    if (sessionConfig?.emi && native) return;
 
     if (config.type === 'esp-command') {
       const id = Number(config.id), command = String(config.command ?? '');
@@ -176,10 +189,16 @@ server.on('connection', (webSocket) => {
       catch (error) { fail(error.message); webSocket.close(); return; }
       native = spawn(selectedHelper, args, {
         cwd: path.dirname(selectedHelper),
+        env: launchConfig.source === 'esp-sdr' ? process.env : rsp1RuntimeEnvironment(),
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      const session = { native, webSocket, esp: launchConfig.source === 'esp-sdr' ? { port: args[0] } : null };
+      // The helper may already have closed its pipe after a device error.
+      native.stdin.on('error', error => {
+        if (error.code !== 'EPIPE' || webSocket.readyState === 1)
+          fail('Native control pipe: ' + error.message);
+      });
+      const session = { native, webSocket, emi: !!launchConfig.emi, esp: launchConfig.source === 'esp-sdr' ? { port: args[0] } : null };
       activeSession = session;
       let diagnostics = '';
       let nativeBuffer = Buffer.alloc(0);
@@ -246,6 +265,7 @@ server.on('connection', (webSocket) => {
     launchNative = launch;
 
     if (activeSession) {
+      if (config.emi || activeSession.emi) { fail('Receiver busy. Stop the active session first.'); webSocket.close(); return; }
       const previous = activeSession;
       activeSession = null;
       previous.native.once('close', () => setTimeout(launch, 250));

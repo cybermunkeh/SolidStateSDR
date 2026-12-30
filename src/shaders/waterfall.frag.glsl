@@ -110,12 +110,26 @@ float sampleFrequencyRangeAtRow(float x, int rowIndex, float sourceSpan) {
   return mix(average, maximum, 0.68);
 }
 
+// Interpolate display pixels in age order, not texture order: adjacent rows
+// in time can straddle the circular buffer's last and first texture row.
+float sampleWaterfallAge(float x, float ageRows, float sourceSpan) {
+  float age = clamp(ageRows, 0.0, max(0.0, uValidRows - 1.0));
+  float younger = floor(age);
+  float blend = fract(age);
+  float level = sampleFrequencyRangeAtRow(x, rowIndexForAge(younger), sourceSpan);
+  if (blend <= 0.0) {
+    return level;
+  }
+  float olderLevel = sampleFrequencyRangeAtRow(x, rowIndexForAge(younger + 1.0), sourceSpan);
+  return mix(level, olderLevel, blend);
+}
+
 float sampleWaterfall(float x, float ageRows) {
   ivec2 dimensions = textureSize(uWaterfall, 0);
   float sourceSpan = max(1.0, abs(dFdx(x)) * float(max(dimensions.x - 1, 1)));
   float rowSpan = max(1.0, abs(dFdy(ageRows)));
   if (rowSpan <= 1.25) {
-    return sampleFrequencyRangeAtRow(x, rowIndexForAge(ageRows), sourceSpan);
+    return sampleWaterfallAge(x, ageRows, sourceSpan);
   }
 
   // When several history rows map to one output pixel, combine mean and max.

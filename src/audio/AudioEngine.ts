@@ -17,6 +17,8 @@ interface SourceHandle {
   stop: () => void;
 }
 
+import type { Channel } from './Measurement';
+
 const ANALYZER_CAPTURE_SIZE = 32768;
 const RSP1_AUDIO_INPUT_LIMIT = 1 << 18;
 
@@ -85,7 +87,7 @@ export class AudioEngine {
     this.analysisBuffer = new Float32Array(analyser.fftSize);
   }
 
-  async start(source: AudioSourceKind, file: File | null, rsp1Start?: Rsp1StartConfig): Promise<void> {
+  async start(source: AudioSourceKind, file: File | null, rsp1Start?: Rsp1StartConfig, deviceId = '', channel:Channel = 'mix'): Promise<void> {
     if (source === 'esp-sdr') throw new Error('ESP-SDR uses its native serial spectrum source.');
     if (source === 'rsp1') {
       if (!rsp1Start) {
@@ -121,11 +123,11 @@ export class AudioEngine {
       await this.context.resume();
     }
 
-    await this.setSource(source, file);
+    await this.setSource(source, file, deviceId, channel);
     this.running = true;
   }
 
-  async setSource(source: AudioSourceKind, file: File | null): Promise<void> {
+  async setSource(source: AudioSourceKind, file: File | null, deviceId = '', channel:Channel = 'mix'): Promise<void> {
     if (!this.context || !this.inputGain) {
       throw new Error('Audio engine is not initialized.');
     }
@@ -134,23 +136,41 @@ export class AudioEngine {
 
     const context = this.context;
 
+    const connectInput = (node: AudioNode, channels?:number) => {
+      if(channel==='mix') {node.connect(this.inputGain!);return;}
+      if(channel==='right' && channels !== 2 && (channels??0)<2)
+        throw Error('Right channel requires a verified stereo source. Select Mono mix or Left.');
+      const split=context.createChannelSplitter(2);
+      node.connect(split);
+      split.connect(this.inputGain!,channel==='left'?0:1);
+    };
     if (source === 'microphone') {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('Audio input requires HTTPS or localhost.');
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          channelCount: { ideal: 1 },
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          channelCount: channel==='right' ? {min:2,ideal:2} : {ideal:2},
           echoCancellation: false,
           autoGainControl: false,
           noiseSuppression: false
         }
       });
 
+      this.microphoneStream = stream;
+      const track = stream.getAudioTracks()[0];
+      track.onended = () => {
+        if (this.microphoneStream !== stream) return;
+        void this.stop();
+        this.rsp1DisconnectHandler?.('Audio input disconnected.');
+      };
       const mediaSource = context.createMediaStreamSource(stream);
-      mediaSource.connect(this.inputGain);
+      connectInput(mediaSource,track.getSettings().channelCount);
 
       this.microphoneStream = stream;
       this.sourceHandle = {
         output: mediaSource,
         stop: () => {
+          track.onended = null;
           mediaSource.disconnect();
           stream.getTracks().forEach((track) => track.stop());
         }
@@ -171,7 +191,7 @@ export class AudioEngine {
       const fileSource = context.createBufferSource();
       fileSource.buffer = decoded;
       fileSource.loop = true;
-      fileSource.connect(this.inputGain);
+      connectInput(fileSource,decoded.numberOfChannels);
       fileSource.start();
 
       this.sourceHandle = {
@@ -200,6 +220,10 @@ export class AudioEngine {
     };
 
     this.currentSource = source;
+  }
+
+  inputSettings() {
+    return this.microphoneStream?.getAudioTracks()[0]?.getSettings();
   }
 
   setInputGain(linearGain: number): void {
@@ -547,6 +571,10 @@ export class AudioEngine {
 
   hasNativeRsp1Dsp(): boolean {
     return this.running && this.currentSource === 'rsp1' && (this.rsp1Source?.hasNativeDsp() ?? false);
+  }
+
+  getRsp1GainDb(): number | undefined {
+    return this.rsp1Source?.currentGainDb;
   }
 
   getRsp1HardwareVersion(): number {

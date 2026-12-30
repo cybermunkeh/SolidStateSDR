@@ -19,6 +19,15 @@ function nativeHeader(type: number, payloadBytes: number): ArrayBuffer {
 }
 
 describe('RSP1 native frame protocol', () => {
+  it('reads the optional linear power plane without copying', () => {
+    const buffer=nativeHeader(1,16+4*6);
+    new DataView(buffer).setUint32(28,4,true);
+    new Float32Array(buffer,52).set([1e-14,1,2,3]);
+    const f=parseRsp1NativeFrame(buffer);
+    if(f?.type!=='spectrum')throw Error('missing spectrum');
+    expect(f.power?.buffer).toBe(buffer);
+    expect(f.power?.[0]).toBe(Math.fround(1e-14));
+  });
   it('parses compact Uint8 spectrum and peak planes without conversion', () => {
     const fftSize = 4;
     const buffer = nativeHeader(1, 16 + fftSize * 2);

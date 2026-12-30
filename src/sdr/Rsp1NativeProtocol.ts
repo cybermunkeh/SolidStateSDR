@@ -14,6 +14,9 @@ export interface Rsp1NativeSpectrumFrame {
   gapRowsBefore: number;
   droppedCaptureSamples: number;
   droppedDisplayFrames: number;
+  power?: Float32Array;
+  snapshot?: Int16Array;
+  rail?: boolean;
   normalized: Uint8Array;
   peaks: Uint8Array;
 }
@@ -47,7 +50,11 @@ export function parseRsp1NativeFrame(buffer: ArrayBuffer): Rsp1NativeFrame | nul
   if (frameType === 1) {
     if (payloadBytes < RSP1_NATIVE_SPECTRUM_PREFIX_BYTES) return null;
     const fftSize = view.getUint32(payloadOffset, true);
-    if (fftSize < 2 || payloadBytes !== RSP1_NATIVE_SPECTRUM_PREFIX_BYTES + fftSize * 2) return null;
+    const flags = view.getUint32(24, true);
+    const iq = Boolean(flags & 2);
+    const measured = payloadBytes === RSP1_NATIVE_SPECTRUM_PREFIX_BYTES + fftSize * (iq ? 10 : 6);
+    if (iq && !measured) return null;
+    if (fftSize < 2 || (measured ? fftSize % 2 !== 0 : payloadBytes !== RSP1_NATIVE_SPECTRUM_PREFIX_BYTES + fftSize * 2)) return null;
     const valuesOffset = payloadOffset + RSP1_NATIVE_SPECTRUM_PREFIX_BYTES;
     return {
       type: 'spectrum',
@@ -57,6 +64,9 @@ export function parseRsp1NativeFrame(buffer: ArrayBuffer): Rsp1NativeFrame | nul
       gapRowsBefore: view.getUint32(payloadOffset + 4, true),
       droppedCaptureSamples: view.getUint32(payloadOffset + 8, true),
       droppedDisplayFrames: view.getUint32(payloadOffset + 12, true),
+      ...(measured ? { power: new Float32Array(buffer, valuesOffset + fftSize * 2, fftSize) } : {}),
+      ...(iq ? { snapshot: new Int16Array(buffer, valuesOffset + fftSize * 6, fftSize * 2) } : {}),
+      rail: Boolean(flags & 1),
       normalized: new Uint8Array(buffer, valuesOffset, fftSize),
       peaks: new Uint8Array(buffer, valuesOffset + fftSize, fftSize)
     };

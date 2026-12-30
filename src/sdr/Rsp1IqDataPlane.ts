@@ -1,3 +1,4 @@
+const CS8_TO_FLOAT = Float32Array.from({ length: 256 }, (_, x) => (x < 128 ? x : x-256)/128);
 const BUFFER_COMPLEX_SAMPLES = 1 << 19;
 const U8_TO_FLOAT = Float32Array.from({ length: 256 }, (_, value) => (value - 127.5) / 127.5);
 
@@ -21,7 +22,8 @@ export class Rsp1IqDataPlane {
     this.ring = new Float32Array(capacity * 2);
   }
 
-  ingestUnsigned8(bytes: Uint8Array, firstSample = this.newestSample): void {
+  ingestUnsigned8(bytes: Uint8Array, firstSample = this.newestSample, signed = false): void {
+    const values = signed ? CS8_TO_FLOAT : U8_TO_FLOAT;
     const complexCount = bytes.length >> 1;
     if (firstSample !== this.newestSample) {
       this.availableComplex = 0;
@@ -39,8 +41,8 @@ export class Rsp1IqDataPlane {
       let targetFloat = this.writeComplex * 2;
       const targetEnd = targetFloat + segmentLength * 2;
       while (targetFloat < targetEnd) {
-        this.ring[targetFloat] = U8_TO_FLOAT[bytes[sourceByte]];
-        this.ring[targetFloat + 1] = U8_TO_FLOAT[bytes[sourceByte + 1]];
+        this.ring[targetFloat] = values[bytes[sourceByte]];
+        this.ring[targetFloat + 1] = values[bytes[sourceByte + 1]];
         sourceByte += 2;
         targetFloat += 2;
       }

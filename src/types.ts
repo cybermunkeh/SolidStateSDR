@@ -86,6 +86,7 @@ export interface Rsp1DemodulationControl {
  * an SDRplay device restart.
  */
 export interface Rsp1DspControl {
+  measure?: boolean;
   fftSize: number;
   windowFunction: WindowFunction;
   minDb: number;

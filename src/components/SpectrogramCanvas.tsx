@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { AudioSourceKind, FrequencyScale, ViewMode } from '../types';
 import { frequencyToXNorm, xNormToFrequency } from '../utils/frequencyScale';
+import { wheelDeltaPixels } from '../utils/frequencyZoom';
 import { Canvas2DFallbackRenderer } from '../rendering/webgl/Canvas2DFallbackRenderer';
 import { SpectrogramRenderer } from '../rendering/webgl/types';
 import { WebGLSpectrogramRenderer } from '../rendering/webgl/WebGLSpectrogramRenderer';
@@ -23,6 +24,7 @@ interface SpectrogramCanvasProps {
   waterfallHistoryRows: number;
   waterfall3d: boolean;
   onZoomChange: (start: number, end: number) => void;
+  onWheelZoom: (anchor: number, deltaPixels: number) => void;
   onSpectrumSplitRatioChange: (ratio: number) => void;
   onTuneFrequency: (frequencyHz: number) => void;
   onWaterfallHoverChange: (hovered: boolean) => void;
@@ -156,24 +158,24 @@ export function SpectrogramCanvas(props: SpectrogramCanvasProps): JSX.Element {
     } else if (props.frequencyScale === 'linear') {
       const segments = 8;
       for (let i = 0; i <= segments; i += 1) {
-        tickFrequencies.push((nyquist / segments) * i);
+        tickFrequencies.push(nyquist * (props.zoomStart + (props.zoomEnd-props.zoomStart)*i/segments));
       }
     } else {
       const candidates = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000];
       candidates.forEach((freq) => {
-        if (freq <= nyquist) {
+        if (freq <= nyquist && freq >= nyquist * props.zoomStart && freq <= nyquist * props.zoomEnd) {
           tickFrequencies.push(freq);
         }
       });
       if (tickFrequencies.length === 0 || tickFrequencies[tickFrequencies.length - 1] < nyquist * 0.9) {
-        tickFrequencies.push(nyquist);
+        tickFrequencies.push(nyquist * props.zoomEnd);
       }
     }
 
     tickFrequencies.forEach((freq) => {
       const xNorm = props.centerFrequencyHz !== null
         ? ((freq - (props.centerFrequencyHz - nyquist)) / props.sampleRate - props.zoomStart) / (props.zoomEnd - props.zoomStart)
-        : frequencyToXNorm(freq, nyquist, props.frequencyScale);
+        : frequencyToXNorm((freq - nyquist * props.zoomStart)/(props.zoomEnd-props.zoomStart), nyquist, props.frequencyScale);
       const x = xNorm * width;
       const isTunedCenter = props.centerFrequencyHz !== null && Math.abs(freq - props.centerFrequencyHz) < 1;
 
@@ -430,17 +432,17 @@ export function SpectrogramCanvas(props: SpectrogramCanvasProps): JSX.Element {
   };
 
   const handleWheel = (event: React.WheelEvent<HTMLCanvasElement>): void => {
-    event.preventDefault();
+    if (event.ctrlKey || event.deltaY === 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)
+        || panAnchorRef.current || terrainAnchorRef.current) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const delta = wheelDeltaPixels(event.deltaY, event.deltaMode, rect.height);
     if (props.waterfall3d) {
-      props.onWaterfall3dZoom(event.deltaY);
+      props.onWaterfall3dZoom(delta);
       return;
     }
-    const width = props.zoomEnd - props.zoomStart;
-    const nextWidth = Math.min(1, Math.max(1 / 64, width * (event.deltaY > 0 ? 1.35 : 0.74)));
-    // Touchpad two-finger scrolling maps to wheel events. Always keep the
-    // center frequency fixed in the middle while changing magnification.
-    const start = (1 - nextWidth) / 2;
-    props.onZoomChange(start, start + nextWidth);
+    const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+    const nyquist = Math.max(1, props.sampleRate * 0.5);
+    props.onWheelZoom(props.frequencyScale === 'linear' ? x : xNormToFrequency(x, nyquist, props.frequencyScale) / nyquist, delta);
   };
 
   const handleMouseLeave = (): void => {
@@ -573,7 +575,7 @@ export function SpectrogramCanvas(props: SpectrogramCanvasProps): JSX.Element {
         onPointerUp={stopPanning}
         onPointerCancel={stopPanning}
         onDoubleClick={() => props.waterfall3d ? props.onWaterfall3dReset() : props.onZoomChange(0, 1)}
-        title={props.waterfall3d ? 'Drag: rotate / tilt · Shift + drag: pan · Wheel: zoom · Double-click: reset 3D view' : 'Hold + drag waterfall left/right: pan zoom or live sweep · Two-finger scroll: centered zoom · Double-click: reset zoom'}
+        title={props.waterfall3d ? 'Drag: rotate / tilt · Shift + drag: pan · Wheel: zoom · Double-click: reset 3D view' : 'Drag waterfall: pan when zoomed · Scroll vertically: zoom at pointer · Double-click: reset zoom'}
       />
       {props.viewMode === 'split' && (
         <div

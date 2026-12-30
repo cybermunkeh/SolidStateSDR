@@ -75,6 +75,9 @@ struct NativeEngineConfig {
     std::uint32_t waterfall_lines_per_second = 50;
     float min_db = -80.0F;
     float max_db = -10.0F;
+    bool measure = false;
+    bool emi = false;
+    bool snapshot_iq = false;
     float smoothing = 0.01F;
     float peak_decay_per_frame = 0.003F;
     std::int32_t frequency_shift_hz = 0;

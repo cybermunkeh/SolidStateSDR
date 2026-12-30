@@ -183,6 +183,34 @@ public:
     }
 
     bool has_lab_tx() const { return (le<std::uint16_t>(info().data() + 70) & 0x0100) != 0; }
+    bool has_monitor() const { return (le<std::uint16_t>(info().data() + 70) & 0x0200) != 0; }
+
+    using MonitorResult = std::array<std::uint32_t, 7>;
+    MonitorResult monitor_result() const {
+        MonitorResult data{};
+        WINUSB_SETUP_PACKET setup{0xc0, 0x37, 0, 0, sizeof(data)};
+        ULONG read = 0;
+        if (!WinUsb_ControlTransfer(usb_, setup, reinterpret_cast<PUCHAR>(data.data()),
+                                    sizeof(data), &read, nullptr) || read != sizeof(data))
+            throw std::runtime_error("Zephyr monitor result read failed: " + std::to_string(GetLastError()));
+        return data;
+    }
+
+    MonitorResult monitor_channel(USHORT channel) {
+        const auto previous = monitor_result()[0];
+        control_out(0x36, channel);
+        for (int attempts = 0; attempts < 200; ++attempts) {
+            const auto v = monitor_result();
+            if (v[0] != previous && v[1] == channel && v[2] != 1) {
+                if (v[2] != 0 || !v[3] || v[4] != 16000000)
+                    throw std::runtime_error("Zephyr monitor capture failed on channel " + std::to_string(channel) +
+                                             ": " + std::to_string(static_cast<std::int32_t>(v[2])));
+                return v;
+            }
+            Sleep(2);
+        }
+        throw std::runtime_error("Zephyr monitor capture timed out");
+    }
 
     using TxStatus = std::array<std::uint32_t, 6>;
     TxStatus tx_status() const {

@@ -710,11 +710,51 @@ static int zephyr_tx(int argc, char** argv) {
     }
 }
 
+static int zephyr_monitor(int argc, char** argv) {
+    if (argc != 5) throw std::runtime_error("Expected monitor channel list, interval in ms and sweep count");
+    const auto interval = std::stoul(argv[3]), sweeps = std::stoul(argv[4]);
+    if (interval < 10 || interval > 2000 || sweeps > 10)
+        throw std::runtime_error("Invalid monitor interval or sweep count");
+    std::istringstream input(argv[2]);
+    std::vector<USHORT> channels;
+    std::string arg;
+    while (std::getline(input, arg, ',')) {
+        if (arg.empty() || arg.find_first_not_of("0123456789") != std::string::npos)
+            throw std::runtime_error("Invalid monitor channel");
+        const auto channel = std::stoul(arg);
+        if (channel >= 79 || std::find(channels.begin(), channels.end(), channel) != channels.end())
+            throw std::runtime_error("Monitor channels must be unique and within 0–78");
+        channels.push_back(static_cast<USHORT>(channel));
+    }
+    if (channels.empty()) throw std::runtime_error("Select at least one monitor channel");
+    zephyr_usb::Device device;
+    const auto state = device.state();
+    if (!device.has_monitor() || state.requested_mode != 0 || (state.status & 4))
+        throw std::runtime_error("Channel monitor requires idle ESP32-S3 with compatible Zephyr firmware");
+    const auto begin = std::chrono::steady_clock::now();
+    auto active = [&] { return running && (sweeps != 0 || !lab_stop_requested()); };
+    for (unsigned sweep = 0; active() && (!sweeps || sweep < sweeps); ++sweep) {
+        for (const auto channel : channels) {
+            if (!active()) return 0;
+            const auto started = std::chrono::steady_clock::now();
+            const auto v = device.monitor_channel(channel);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
+            std::cout << "{\"sweep\":" << sweep << ",\"channel\":" << v[1] << ",\"samples\":" << v[3]
+                      << ",\"timeMs\":" << ms << ",\"mean\":" << static_cast<std::int32_t>(v[5]) / 100.0
+                      << ",\"peak\":" << static_cast<std::int32_t>(v[6]) / 100.0 << "}\n" << std::flush;
+            const auto deadline = started + std::chrono::milliseconds(interval);
+            while (active() && std::chrono::steady_clock::now() < deadline) Sleep(2);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     _setmode(_fileno(stdout), _O_BINARY);
     setvbuf(stderr, nullptr, _IONBF, 0);
     SetConsoleCtrlHandler(console_handler, TRUE);
     try {
+        if (argc >= 2 && std::string_view(argv[1]) == "--zephyr-monitor") return zephyr_monitor(argc, argv);
         if (argc == 2 && std::string_view(argv[1]) == "--zephyr-check-tx-usb") {
             zephyr_usb::Device device;
             const auto off = device.state();

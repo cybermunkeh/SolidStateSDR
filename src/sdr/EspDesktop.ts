@@ -44,6 +44,7 @@ export interface EspStagingResult {
 }
 
 type NativeMessage = string | ArrayBuffer | null;
+export interface MonitorRow { sweep: number; channel: number; samples: number; timeMs: number; mean: number; peak: number }
 
 interface DesktopApi {
   send: (id: number, value: string | null) => void;
@@ -57,6 +58,9 @@ interface DesktopApi {
     stagedOnly: boolean; authorized: boolean }, data: ArrayBuffer) =>
       Promise<{ active: false; stagedBytes?: number; playedStoredSamples?: number }>;
   stopTransmit: () => Promise<void>;
+  startMonitor: (channels: number[], interval: number) => Promise<void>;
+  stopMonitor: () => Promise<void>;
+  onMonitor: (callback: (event: { rows?: MonitorRow[]; done?: boolean; error?: string }) => void) => () => void;
   onCaptureProgress: (callback: (event: {received: number; expected: number}) => void) => () => void;
 }
 

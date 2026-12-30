@@ -58,6 +58,9 @@ struct HardwareConfig {
 struct CallbackContext {
     NativeDspEngine* engine = nullptr;
     sdrplay_api_DeviceT* device = nullptr;
+    bool emi = false;
+    bool sequence = false;
+    unsigned int next_sample = 0;
 };
 
 static bool parse_bool_token(std::string_view token, bool fallback)
@@ -122,6 +125,12 @@ static NativeEngineConfig parse_engine_config(int argc, char** argv, double samp
     if (argc > 18) config.dc_remove = std::atoi(argv[18]) != 0;
     if (argc > 19) config.demodulation = rsp1native::parse_demodulation_kind(argv[19]);
     if (argc > 20) config.demodulation_offset_hz = std::atoi(argv[20]);
+    if (argc > 22) config.measure = std::atoi(argv[22]) == 1;
+    config.emi = config.measure && argc > 23 && std::atoi(argv[23]) == 1;
+    if (config.emi) {
+        config.snapshot_iq = argc > 24 && std::atoi(argv[24]) == 1;
+        config.waterfall_lines_per_second = config.fft_size > 65536 ? 4 : 8;
+    } else if (config.fft_size > 65536) config.fft_size = 16384;
     if (argc > 21) config.demodulation_bandwidth_hz = static_cast<std::uint32_t>(std::strtoul(argv[21], nullptr, 10));
     return config;
 }
@@ -247,12 +256,26 @@ static bool write_native_frame(const std::uint8_t* bytes, std::size_t size, void
     return std::fflush(stdout) == 0;
 }
 
-static void stream_callback(short* xi, short* xq, sdrplay_api_StreamCbParamsT*,
+static void stream_callback(short* xi, short* xq, sdrplay_api_StreamCbParamsT* params,
                             unsigned int count, unsigned int reset, void* context)
 {
-    if (!running || reset) return;
-    const auto* callback_context = static_cast<CallbackContext*>(context);
+    if (!running) return;
+    auto* callback_context = static_cast<CallbackContext*>(context);
     if (callback_context && callback_context->engine) {
+        if (callback_context->emi && params) {
+            if (reset) {
+                callback_context->engine->advance_iq_gap(std::max(count, 1U));
+                callback_context->sequence = false;
+                return;
+            }
+            if (callback_context->sequence && params->firstSampleNum != callback_context->next_sample) {
+                const auto gap = params->firstSampleNum - callback_context->next_sample;
+                callback_context->engine->advance_iq_gap(gap < 0x80000000U ? gap : 1U);
+            }
+            callback_context->next_sample = params->firstSampleNum + count;
+            callback_context->sequence = true;
+        }
+        if (reset) return;
         // The callback does exactly two memcpy operations per bounded slot.
         // It never executes an FFT, waits on a mutex, or writes to a pipe.
         callback_context->engine->push_iq(xi, xq, count);
@@ -308,14 +331,20 @@ static bool collect_native_self_test_frame(const std::uint8_t* bytes, std::size_
         }
         rsp1native::SpectrumFramePrefix prefix{};
         std::memcpy(&prefix, bytes + sizeof(header), sizeof(prefix));
-        const std::size_t expected_bytes = sizeof(prefix) + static_cast<std::size_t>(prefix.fft_size) * 2U;
+        const std::size_t expected_bytes = sizeof(prefix) + static_cast<std::size_t>(prefix.fft_size) * 6U;
         if (prefix.fft_size != 16'384U || header.payload_bytes != expected_bytes) {
             sink->valid = false;
             return false;
         }
         const auto* normalized = bytes + sizeof(header) + sizeof(prefix);
         const bool has_energy = std::any_of(normalized, normalized + prefix.fft_size, [](std::uint8_t value) { return value > 0; });
-        if (!has_energy) {
+        float max_power = 0;
+        for (unsigned j = 0; j < prefix.fft_size; ++j) {
+            float power;
+            std::memcpy(&power, normalized + 2 * prefix.fft_size + j * sizeof(float), sizeof(float));
+            max_power = std::max(max_power, power);
+        }
+        if (!has_energy || !(max_power > 0.01F)) {
             sink->valid = false;
             return false;
         }
@@ -329,6 +358,7 @@ static bool collect_native_self_test_frame(const std::uint8_t* bytes, std::size_
 static int run_native_self_test()
 {
     NativeEngineConfig config;
+    config.measure = true;
     config.fft_size = 16'384;
     config.sample_rate = 2'000'000;
     config.frequency_shift_hz = 11'000;
@@ -396,7 +426,7 @@ int main(int argc, char** argv)
     bool initialized = false;
     sdrplay_api_RxChannelParamsT* channel = nullptr;
     sdrplay_api_CallbackFnsT callbacks{};
-    CallbackContext callback_context{&engine, nullptr};
+    CallbackContext callback_context{&engine, nullptr, engine_config.emi};
 
     auto fail = [&](const char* stage, sdrplay_api_ErrT error) {
         std::fprintf(stderr, "ERROR %s: %s (%d)\n", stage, sdrplay_api_GetErrorString(error), error);
@@ -425,6 +455,16 @@ int main(int argc, char** argv)
         return 1;
     }
     device = &devices[0];
+    if (engine_config.emi) {
+        device = std::find_if(devices, devices + count, [](const auto& d) { return d.hwVer == 1; });
+        if (device == devices + count) {
+            std::fprintf(stderr, "ERROR EMI Comparison requires an original RSP1\n");
+            sdrplay_api_UnlockDeviceApi();
+            sdrplay_api_Close();
+            engine.stop();
+            return 1;
+        }
+    }
     error = sdrplay_api_SelectDevice(device);
     sdrplay_api_UnlockDeviceApi();
     if (error != sdrplay_api_Success) {
@@ -453,6 +493,13 @@ int main(int argc, char** argv)
         goto cleanup;
     }
     initialized = true;
+    if (engine_config.emi) {
+        std::fprintf(stderr, "STATUS emi serial=%s agc=%d gr=%d lna=%u lo=%.0f adc=%.0f bw=%d if=%d ppm=%.6f dc=%d iq=%d\n",
+            device->SerNo, int(channel->ctrlParams.agc.enable), channel->tunerParams.gain.gRdB,
+            unsigned(channel->tunerParams.gain.LNAstate), channel->tunerParams.rfFreq.rfHz,
+            params->devParams->fsFreq.fsHz, int(channel->tunerParams.bwType), int(channel->tunerParams.ifType),
+            params->devParams->ppm, int(channel->ctrlParams.dcOffset.DCenable), int(channel->ctrlParams.dcOffset.IQenable));
+    }
     std::fprintf(stderr,
                  "READY RSP native-dsp hw=%u frequency=%.0f outputRate=%.0f deviceRate=%.0f decimation=%u fft=%u\n",
                  device->hwVer, hardware_config.frequency_hz, sample_rate, sample_rate_config.device_fs_hz,
@@ -567,6 +614,9 @@ int main(int argc, char** argv)
                         >> engine_config.frequency_shift_hz >> dc_remove >> demodulation >> engine_config.demodulation_offset_hz
                         >> engine_config.demodulation_bandwidth_hz;
                 if (!command.fail()) {
+                    int measure = 0;
+                    command >> measure;
+                    engine_config.measure = measure == 1;
                     engine_config.window = rsp1native::parse_window_kind(window, engine_config.window);
                     engine_config.demodulation = rsp1native::parse_demodulation_kind(demodulation, engine_config.demodulation);
                     engine_config.dc_remove = dc_remove != 0;

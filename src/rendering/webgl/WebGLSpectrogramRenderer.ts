@@ -154,6 +154,20 @@ export class WebGLSpectrogramRenderer implements SpectrogramRenderer {
   private readonly vao: WebGLVertexArrayObject;
 
   private fftSize = 1024;
+  private textureLimit = 0;
+
+  // Preserve narrow peaks across the entire span on GPUs with small textures.
+  private fit<T extends Uint8Array | Float32Array>(data:T, scratch:Uint8Array): T | Uint8Array {
+    if(data.length <= this.bins) return data;
+    let start=0;
+    for(let i=0;i<this.bins;i++){
+      const end=Math.floor((i+1)*data.length/this.bins);
+      let max=0;
+      while(start<end) max=Math.max(max,data[start++]);
+      scratch[i]=data instanceof Float32Array ? Math.round(clamp01(max)*255) : max;
+    }
+    return scratch;
+  }
   private linesPerSecond = DEFAULT_WATERFALL_LINES_PER_SECOND;
   private bins = deriveWaterfallGeometry(this.fftSize, this.linesPerSecond).bins;
   private waterfallRows = deriveWaterfallGeometry(this.fftSize, this.linesPerSecond).rows;
@@ -223,7 +237,8 @@ export class WebGLSpectrogramRenderer implements SpectrogramRenderer {
 
   setGeometry(fftSize: number, binCount: number): void {
     const nextFftSize = Math.max(2, Math.floor(fftSize));
-    const nextBinCount = Math.max(16, Math.floor(binCount));
+    this.textureLimit ||= this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE);
+    const nextBinCount = Math.min(this.textureLimit, Math.max(16, Math.floor(binCount)));
     const geometry = deriveWaterfallGeometry(nextBinCount, this.linesPerSecond);
 
     if (
@@ -308,6 +323,10 @@ export class WebGLSpectrogramRenderer implements SpectrogramRenderer {
   }
 
   updateSpectrum(normalized: Float32Array, peak: Float32Array | null): void {
+    if(normalized.length>this.bins && (!peak || peak.length===normalized.length)){
+      return this.updateSpectrumBytes(this.fit(normalized,this.spectrumUpload) as Uint8Array,
+        peak ? this.fit(peak,this.peakUpload) as Uint8Array : null);
+    }
     const gl = this.gl;
     const bins = this.bins;
 
@@ -336,6 +355,8 @@ export class WebGLSpectrogramRenderer implements SpectrogramRenderer {
     const gl = this.gl;
     const bins = this.bins;
     if (normalized.length < bins) return;
+    normalized=this.fit(normalized,this.spectrumUpload);
+    if(peak)peak=this.fit(peak,this.peakUpload);
     gl.bindTexture(gl.TEXTURE_2D, this.spectrumTexture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, bins, 1, gl.RED, gl.UNSIGNED_BYTE, normalized.subarray(0, bins));
     gl.bindTexture(gl.TEXTURE_2D, this.peakTexture);
@@ -348,6 +369,7 @@ export class WebGLSpectrogramRenderer implements SpectrogramRenderer {
   }
 
   appendWaterfallRow(normalized: Float32Array, metadata?: WaterfallRowMetadata): void {
+    if(normalized.length>this.bins) return this.appendWaterfallRowBytes(this.fit(normalized,this.rowUpload) as Uint8Array,metadata);
     const gl = this.gl;
     const bins = this.bins;
 
@@ -377,7 +399,7 @@ export class WebGLSpectrogramRenderer implements SpectrogramRenderer {
 
   appendWaterfallRowBytes(normalized: Uint8Array, metadata?: WaterfallRowMetadata): void {
     if (normalized.length < this.bins) return;
-    this.rowUpload.set(normalized.subarray(0, this.bins));
+    this.rowUpload.set(this.fit(normalized,this.rowUpload));
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.waterfallTexture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, this.writeRow, this.bins, 1, gl.RED, gl.UNSIGNED_BYTE, this.rowUpload);

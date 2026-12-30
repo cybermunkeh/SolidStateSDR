@@ -18,7 +18,7 @@
 namespace rsp1native {
 namespace {
 
-constexpr std::uint32_t kMaximumFftSize = 65'536;
+constexpr std::uint32_t kMaximumFftSize = 262'144;
 // 128 × 16,384 complex samples retain roughly 210 ms at 10 MS/s. The queue
 // absorbs scheduler and pipe jitter while keeping the SDRplay callback fully
 // non-blocking.
@@ -27,7 +27,7 @@ constexpr std::uint32_t kCaptureSlotMask = kCaptureSlots - 1;
 constexpr std::uint32_t kCaptureSlotSamples = 16'384;
 constexpr std::uint32_t kOutputSlots = 8;
 constexpr std::uint32_t kOutputSlotMask = kOutputSlots - 1;
-constexpr std::size_t kMaximumFrameBytes = sizeof(NativeFrameHeader) + sizeof(SpectrumFramePrefix) + kMaximumFftSize * 2;
+constexpr std::size_t kMaximumFrameBytes = sizeof(NativeFrameHeader) + sizeof(SpectrumFramePrefix) + kMaximumFftSize * 10;
 constexpr float kInt16Scale = 1.0F / 32768.0F;
 
 static_assert((kCaptureSlots & (kCaptureSlots - 1)) == 0, "capture queue needs a power-of-two size");
@@ -220,6 +220,9 @@ private:
 };
 
 struct SpectrumResult {
+    const std::int16_t* iq = nullptr;
+    bool rail = false;
+    const float* power = nullptr;
     const std::uint8_t* current = nullptr;
     const std::uint8_t* peaks = nullptr;
     std::uint32_t size = 0;
@@ -251,6 +254,9 @@ public:
         normalized_.assign(config_.fft_size, 0.0F);
         peaks_.assign(config_.fft_size, 0.0F);
         dbfs_.assign(config_.fft_size, config_.min_db);
+        power_.resize(config_.measure ? config_.fft_size : 0);
+        iq_.resize(config_.snapshot_iq ? config_.fft_size * 2U : 0);
+        rail_ = false;
         current_bytes_.assign(config_.fft_size, 0);
         peak_bytes_.assign(config_.fft_size, 0);
         history_write_ = 0;
@@ -273,6 +279,7 @@ public:
     bool push(std::int16_t i, std::int16_t q, std::uint64_t end_sample, SpectrumResult& result)
     {
         history_i_[history_write_] = i;
+        if (config_.emi && (i >= 32752 || i <= -32752 || q >= 32752 || q <= -32752)) rail_ = true;
         history_q_[history_write_] = q;
         history_write_ = (history_write_ + 1U) % config_.fft_size;
         history_count_ = std::min<std::uint32_t>(config_.fft_size, history_count_ + 1U);
@@ -308,6 +315,10 @@ public:
         for (std::uint32_t index = 0; index < fft_size; ++index) {
             const auto source = (history_write_ + index) % fft_size;
             input_real_[index] = (static_cast<float>(history_i_[source]) * kInt16Scale - mean_i) * window_[index];
+            if (config_.snapshot_iq) {
+                iq_[2 * index] = history_i_[source];
+                iq_[2 * index + 1] = history_q_[source];
+            }
             input_imag_[index] = (static_cast<float>(history_q_[source]) * kInt16Scale - mean_q) * window_[index];
         }
         fft_->transform(input_real_, input_imag_);
@@ -322,6 +333,7 @@ public:
             const std::int32_t shifted = static_cast<std::int32_t>(bin) + static_cast<std::int32_t>(fft_size / 2U) - shift_bins;
             const auto fft_index = static_cast<std::uint32_t>((shifted % static_cast<std::int32_t>(fft_size) + static_cast<std::int32_t>(fft_size)) % static_cast<std::int32_t>(fft_size));
             const float magnitude = std::sqrt(real[fft_index] * real[fft_index] + imag[fft_index] * imag[fft_index]) / window_sum_;
+            if (config_.measure) power_[bin] = magnitude * magnitude;
             const float raw = clamp01((std::clamp(20.0F * safe_log10(magnitude), config_.min_db, config_.max_db) - config_.min_db) / range);
             const float smoothed = normalized_[bin] * smoothing + raw * (1.0F - smoothing);
             normalized_[bin] = smoothed;
@@ -353,6 +365,10 @@ public:
             peak_bytes_[index] = static_cast<std::uint8_t>(std::lround(clamp01(peaks_[index]) * 255.0F));
         }
         SpectrumResult result;
+        result.power = config_.measure ? power_.data() : nullptr;
+        result.iq = config_.snapshot_iq ? iq_.data() : nullptr;
+        result.rail = rail_;
+        rail_ = false;
         result.current = current_bytes_.data();
         result.peaks = peak_bytes_.data();
         result.size = fft_size;
@@ -372,6 +388,9 @@ private:
     std::vector<float> normalized_;
     std::vector<float> peaks_;
     std::vector<float> dbfs_;
+    std::vector<float> power_;
+    std::vector<std::int16_t> iq_;
+    bool rail_ = false;
     std::vector<std::uint8_t> current_bytes_;
     std::vector<std::uint8_t> peak_bytes_;
     std::uint32_t history_write_ = 0;
@@ -508,7 +527,7 @@ struct CaptureSlot {
 };
 
 struct OutputSlot {
-    std::array<std::uint8_t, kMaximumFrameBytes> bytes{};
+    std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(sizeof(NativeFrameHeader) + sizeof(SpectrumFramePrefix) + 65536U * 6U);
     std::size_t size = 0;
 };
 
@@ -519,6 +538,7 @@ struct NativeDspEngine::Impl {
         : config(input), sink(frame_sink), sink_context(frame_sink_context)
     {
         config.fft_size = clamp_fft_size(config.fft_size);
+        if (config.emi) for (auto& slot : output_slots) slot.bytes.resize(kMaximumFrameBytes);
     }
 
     NativeEngineConfig config{};
@@ -561,7 +581,7 @@ struct NativeDspEngine::Impl {
         prefix.gap_rows_before = gap_rows_before;
         prefix.dropped_capture_samples = dropped_capture;
         prefix.dropped_display_frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(dropped_display_frames.load(std::memory_order_relaxed), std::numeric_limits<std::uint32_t>::max()));
-        const std::size_t payload_size = sizeof(prefix) + result.size * 2U;
+        const std::size_t payload_size = sizeof(prefix) + result.size * (result.iq ? 10U : result.power ? 6U : 2U);
         const auto head = output_head.load(std::memory_order_relaxed);
         const auto tail = output_tail.load(std::memory_order_acquire);
         if (head - tail >= kOutputSlots) {
@@ -571,6 +591,8 @@ struct NativeDspEngine::Impl {
         auto& slot = output_slots[head & kOutputSlotMask];
         NativeFrameHeader header;
         header.type = NativeFrameType::Spectrum;
+        if (sizeof(header) + payload_size > slot.bytes.size()) return false;
+        header.flags = (result.rail ? 1U : 0U) | (result.iq ? 2U : 0U);
         header.payload_bytes = static_cast<std::uint32_t>(payload_size);
         header.end_sample = end_sample;
         header.sample_rate = sample_rate;
@@ -579,6 +601,8 @@ struct NativeDspEngine::Impl {
         std::memcpy(payload, &prefix, sizeof(prefix));
         std::memcpy(payload + sizeof(prefix), result.current, result.size);
         std::memcpy(payload + sizeof(prefix) + result.size, result.peaks, result.size);
+        if (result.power) std::memcpy(payload + sizeof(prefix) + result.size * 2U, result.power, result.size * sizeof(float));
+        if (result.iq) std::memcpy(payload + sizeof(prefix) + result.size * 6U, result.iq, result.size * 4U);
         slot.size = sizeof(header) + payload_size;
         output_head.store(head + 1, std::memory_order_release);
         output_wait.notify_one();
@@ -673,7 +697,7 @@ struct NativeDspEngine::Impl {
             SpectrumResult result;
             for (std::uint32_t index = 0; index < slot.count; ++index) {
                 const auto end_sample = slot.first_sample + static_cast<std::uint64_t>(index) + 1U;
-                audio.push(slot.i[index], slot.q[index], end_sample, [this](const std::int16_t* iq, std::uint32_t complex_samples, std::uint32_t sample_rate, std::uint64_t audio_end_sample) {
+                if (!active_config.emi) audio.push(slot.i[index], slot.q[index], end_sample, [this](const std::int16_t* iq, std::uint32_t complex_samples, std::uint32_t sample_rate, std::uint64_t audio_end_sample) {
                     emit_audio(iq, complex_samples, sample_rate, audio_end_sample);
                 });
                 if (spectrum.push(slot.i[index], slot.q[index], end_sample, result)) {

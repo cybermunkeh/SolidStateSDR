@@ -910,3 +910,38 @@ button:disabled {
   .header-frequency { height: 42px; }
   .header-frequency-value, .header-frequency-input { font-size: 14px; }
 }
+.audio-device {
+  flex: 1; min-width: 0; display: flex; align-items: center;
+  justify-content: center; gap: 16px; font-size: 12px; color: #a7bfca;
+}
+.audio-device label {display:flex; align-items:center; gap:10px; min-width:0}
+.audio-device select,.audio-device input {min-width:0; max-width:32vw}
+.audio-reading {font: 13px ui-monospace, monospace; color:#b9eff4; white-space:pre}
+@media(max-width:1050px){
+  header:has(.audio-device), header:has(.esp-frequency) {flex-wrap:wrap; height:auto}
+  header:has(.audio-device) .header-source-select, header:has(.esp-frequency) .header-source-select {display:flex}
+  .audio-device {flex-wrap:wrap; gap:4px; min-width:180px}
+  .audio-device span {display:none}
+  .app-header:has(.audio-device) .header-actions button:not(.settings-toggle) {display:inline-flex;align-items:center;justify-content:center}
+  .app-header:has(.audio-device) .header-actions {flex-shrink:0}
+  .app-shell:has(.audio-device) {grid-template-rows:auto auto minmax(0,1fr) 40px}
+  .app-header:has(.audio-device) {min-height:56px; padding-block:6px; overflow:visible}
+  .app-header .audio-device {order:4; flex:1 0 100%; justify-content:flex-start; gap:8px}
+}
+.audio-device select,.audio-device button {
+  background:#0a2028; color:#c8ecf1; border:1px solid #32515c;
+  border-radius:4px; padding:5px; height:30px; font-size:12px;
+}
+.audio-device button {cursor:pointer;white-space:nowrap}
+.audio-device label {white-space:nowrap;gap:6px}
+.audio-device select {max-width:18vw}
+.audio-device select[aria-label="Channel"] {min-width:92px}
+.operator-strip .audio-dc input {width:15px;height:15px;accent-color:#65e7db}
+.operator-strip[aria-label="Audio measurements"] {overflow-x:auto;white-space:nowrap}
+@media(max-width:1150px){
+  .operator-strip[aria-label="Audio measurements"] {flex-wrap:wrap; height:auto; padding-block:5px}
+  .app-shell:has(.audio-device) {grid-template-rows:auto auto minmax(0,1fr) 40px}
+  .audio-device span {display:none}
+  .audio-reading {white-space:normal}
+  .audio-reading {font-size:11px}
+}

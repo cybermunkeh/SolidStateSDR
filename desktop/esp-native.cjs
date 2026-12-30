@@ -14,7 +14,7 @@ const validPort = port => typeof port === 'string' && /^COM[1-9]\d{0,3}$/.test(p
 const options = { windowsHide: true, timeout: 7000, maxBuffer: 16384 };
 
 function registerEspNative(helper, getWindow) {
-  let live = null, exclusive = false, discovery = null, captureProcess = null, tx = null;
+  let live = null, exclusive = false, discovery = null, captureProcess = null, tx = null, monitor = null;
   const allowed = event => event.sender === getWindow()?.webContents &&
     event.senderFrame === event.sender.mainFrame && event.senderFrame?.url.startsWith('file:');
   const message = (sender, channel, data) => {
@@ -306,6 +306,54 @@ function registerEspNative(helper, getWindow) {
       exclusive = false;
     }
   });
-  return () => { stop(); stopTx(); captureProcess?.kill(); };
+  const stopMonitor = () => {
+    if (monitor && !monitor.stdin.destroyed && !monitor.stdin.writableEnded) monitor.stdin.end('q');
+  };
+  ipcMain.handle('esp-native:monitor-start', (event, channels, interval) => {
+    if (!allowed(event)) throw new Error('Invalid monitor caller.');
+    if (live || exclusive || discovery) throw new Error('Stop ESP-SDR RX/TX before starting the monitor.');
+    if (!Array.isArray(channels) || channels.length < 1 || channels.length > 79 ||
+        new Set(channels).size !== channels.length || !channels.every(ch => Number.isInteger(ch) && ch >= 0 && ch < 79) ||
+        !Number.isInteger(interval) || interval < 10 || interval > 2000) throw new Error('Invalid monitor settings.');
+    const child = spawn(helper, ['--zephyr-monitor', channels.join(','), String(interval), '0'],
+      { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    monitor = child;
+    exclusive = true;
+    let rows = [], diagnostic = '';
+    const emit = () => {
+      if (rows.length) message(event.sender, 'esp-native:monitor-event', { rows });
+      rows = [];
+    };
+    const timer = setInterval(emit, 120);
+    const reader = createInterface({ input: child.stdout });
+    reader.on('line', line => {
+      try {
+        const row = JSON.parse(line);
+        if (row.channel >= 0 && row.channel < 79 && row.samples > 0) rows.push(row);
+        if (rows.length >= 79) emit();
+      } catch {
+        diagnostic = 'Invalid native channel monitor frame.';
+        stopMonitor();
+      }
+    });
+    child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-2000); });
+    child.stdin.on('error', () => {});
+    child.once('error', error => { diagnostic = error.message; });
+    event.sender.once('destroyed', stopMonitor);
+    child.once('close', code => {
+      clearInterval(timer);
+      reader.close();
+      emit();
+      event.sender.removeListener('destroyed', stopMonitor);
+      monitor = null;
+      exclusive = false;
+      message(event.sender, 'esp-native:monitor-event', { done: true, error: code === 0 ? undefined : diagnostic.trim() || 'The ESP-SDR monitor stopped.' });
+    });
+  });
+  ipcMain.handle('esp-native:monitor-stop', event => {
+    if (!allowed(event)) throw new Error('Invalid monitor caller.');
+    stopMonitor();
+  });
+  return () => { stop(); stopTx(); stopMonitor(); captureProcess?.kill(); };
 }
 module.exports = { registerEspNative };

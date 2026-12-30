@@ -1,0 +1,60 @@
+.emi{position:fixed;inset:0;z-index:140;background:#09121b;color:#e3edf6;font:14px/1.35 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums;display:flex;flex-direction:column;overflow:auto;color-scheme:dark}
+.emi *{box-sizing:border-box}
+.emi header button,.emi nav button,.emi main button,.emi .tools select,.emi .tools input{width:auto;flex:none}
+.emi .tools label{display:flex;align-items:center;gap:4px}
+.emi .tools input[type=checkbox]{width:15px}
+.emi .tools input[type=number]{width:68px}
+.emi header select{width:min(310px,100%)}
+.emi .tools span{font-variant-numeric:tabular-nums}
+.emi aside fieldset:disabled{display:none}
+.emi aside fieldset:disabled:last-of-type{display:grid}
+.emi header,.emi nav,.emi .tools,.emi-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.emi header,.emi nav{background:#101d29;padding:8px 18px;border-bottom:1px solid #304150}
+.emi header b{font-size:19px;margin-right:18px}
+.emi .spacer{flex:1}
+.emi button,.emi select,.emi input,.emi textarea{font:inherit;color:#e3edf6;border:1px solid #405463;border-radius:4px;background:#142534;min-height:32px;min-width:0;padding:5px 8px;max-width:100%;accent-color:#7bc9ff}
+.emi header select{max-width:340px}
+.emi button,.emi select,.emi summary{cursor:pointer}
+.emi button:hover:enabled,.emi button[aria-pressed=true]{background:#24465f;border-color:#80c8fc}
+.emi button[aria-pressed=true]{box-shadow:inset 0 -2px #80c8fc}
+.emi button.primary{background:#afe0ff;color:#0a1a25;font-weight:650}
+.emi button.primary:hover:enabled{background:#d5efff}
+.emi :disabled{opacity:.57;cursor:default}
+.emi :focus-visible{outline:2px solid #ffbc68;outline-offset:2px}
+.emi nav{padding-block:5px;gap:4px}
+.emi nav button{border:1px solid transparent;background:transparent}
+.emi-layout{display:grid;grid-template-columns:324px minmax(0,1fr);flex:1;min-height:0}
+.emi aside,.emi main{overflow:auto;min-width:0;scrollbar-gutter:stable}
+.emi aside{background:#101c27;border-right:1px solid #304453;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.emi aside>*{flex-shrink:0}
+.emi fieldset,.emi .pair{display:grid;gap:7px;min-width:0;padding:0;border:0;margin:0}
+.emi .pair{grid-template-columns:1fr 1fr}
+.emi label,.emi small,.emi p,.emi summary{font-size:13px;color:#b7c8d7}
+.emi aside label{display:grid;gap:3px;min-width:0}
+.emi aside label:has(input[type=checkbox]){display:block}
+.emi input[type=checkbox]{min-height:0;vertical-align:middle}
+.emi aside input:not([type=checkbox]),.emi aside select,.emi textarea,.emi progress{width:100%}
+.emi textarea{resize:vertical}
+.emi main{padding:14px 18px 22px;display:block}
+.emi h1,.emi h3,.emi p{margin:0}
+.emi h1{font-size:23px;font-weight:600;letter-spacing:-.4px}
+.emi h3{font-size:14px;padding-block:6px;border-bottom:1px solid #364857}
+.emi main p{margin:4px 0}
+.emi-title{justify-content:space-between}
+.emi-title strong{color:#b9c9d8;font-size:13px}
+.emi .legend span:first-child{color:#ffac55}
+.emi .legend span:nth-child(2){color:#62b8ff}
+.emi .metrics{display:grid;grid-template-columns:repeat(4,1fr);border-block:1px solid #384958;margin:11px 0;padding:8px 0}
+.emi .metrics div{display:grid;padding-left:14px;border-left:1px solid #334351}
+.emi .metrics div:first-child{border:0;padding-left:0}
+.emi .metrics b{font-size:clamp(16px,1.3vw,24px);font-weight:550}
+.emi .tools{font-size:13px;margin:6px 0}
+.emi .tools input[type=number]{width:62px}
+.emi .tools input[type=range]{width:100px}
+.emi .graph{cursor:crosshair;overflow:hidden;border-bottom:1px solid #283746}
+.emi .graph svg{display:block;max-width:100%}
+.emi .conclusion{font-size:16px;color:#f4f8fc;margin-top:10px}
+.emi .warn{color:#ffc585}
+.emi pre{white-space:pre-wrap;overflow-wrap:anywhere;columns:3;background:#101d29;padding:10px}
+@media(max-width:1150px){.emi-layout{grid-template-columns:275px minmax(0,1fr)}.emi .tools{gap:4px}.emi main{padding:10px}}
+@media(max-width:800px){.emi-layout{display:flex;flex-direction:column;min-height:auto}.emi main{order:-1}.emi main,.emi aside{overflow:visible}.emi .metrics{grid-template-columns:1fr 1fr}.emi pre{columns:1}.emi button{min-height:42px}.emi header,.emi nav{padding:5px}.emi nav{flex-wrap:nowrap;overflow-x:auto}.emi nav button{white-space:nowrap}}

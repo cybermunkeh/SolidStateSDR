@@ -14,6 +14,13 @@ contextBridge.exposeInMainWorld('fosphorNative', {
   stage: options => ipcRenderer.invoke('esp-native:stage', options),
   transmit: (options, samples) => ipcRenderer.invoke('esp-native:tx', options, samples),
   stopTransmit: () => ipcRenderer.invoke('esp-native:tx-stop'),
+  startMonitor: (channels, interval) => ipcRenderer.invoke('esp-native:monitor-start', channels, interval),
+  stopMonitor: () => ipcRenderer.invoke('esp-native:monitor-stop'),
+  onMonitor(callback) {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('esp-native:monitor-event', listener);
+    return () => ipcRenderer.removeListener('esp-native:monitor-event', listener);
+  },
   onCaptureProgress(callback) {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('esp-native:hs-progress', listener);

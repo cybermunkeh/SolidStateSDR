@@ -1,11 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { AudioEngine } from './audio/AudioEngine';
+const NearField = lazy(() => import('./components/NearField'));
+const EmiComparison = lazy(() => import('./emi/EmiComparison'));
 import { Rsp1Source } from './sdr/Rsp1Source';
 import { ESP_DEFAULT, ESP_ZEPHYR_DEFAULT, ESP_ZEPHYR_RATES, espDisplayRate, espCenterHz, normalizeEspSdr } from './sdr/EspSdrCapabilities';
 import { EspSdrSettings } from './components/EspSdrSettings';
 import { EspHighSpeedCapture } from './components/EspHighSpeedCapture';
 import { DEFAULT_DEMODULATION_BANDWIDTH_HZ } from './audio/Rsp1Demodulation';
 import { SpectrogramCanvas } from './components/SpectrogramCanvas';
+import { BleDecoder } from './components/BleDecoder';
+import { BleLive, BLE_BURST_COMMAND } from './components/BleLive';
+const ChannelMonitor = lazy(() => import('./components/ChannelMonitor'));
+import { zoomFrequencyRange } from './utils/frequencyZoom';
 import { StatsBar } from './components/StatsBar';
 import { SpectrumAnalyzer } from './dsp/SpectrumAnalyzer';
 import { SpectrumWorkerClient } from './dsp/SpectrumWorkerClient';
@@ -31,10 +37,14 @@ import {
   ViewMode,
   WindowFunction
 } from './types';
-import { frequencyToBinIndex, xNormToFrequency } from './utils/frequencyScale';
+import { frequencyToBinIndex } from './utils/frequencyScale';
 import { buildPaletteTexture } from './utils/palette';
 
 // High-resolution default for SDR waterfall detail (~122 Hz/bin at 2 MS/s).
+import {profiles, audioLevels, dominantBin, type Channel, type Profile} from './audio/Measurement';
+
+const browser = !window.fosphorNative;
+const localBackend = !browser || ['localhost','127.0.0.1'].includes(location.hostname);
 const INITIAL_FFT_SIZE = 16384;
 const RSP1_MIN_FREQUENCY_HZ = 10_000;
 const RSP1_MAX_FREQUENCY_HZ = 2_000_000_000;
@@ -215,8 +225,12 @@ function FrequencyDigitScroller({ frequencyHz, onTuneDelta, compact = false }: {
 
 export default function App(): JSX.Element {
   // The primary workflow is a receiver; opening the device still requires Start.
-  const [source, setSource] = useState<AudioSourceKind>('rsp1');
+  const [source, setSource] = useState<AudioSourceKind>(browser ? 'microphone' : 'rsp1');
   const [txOpen, setTxOpen] = useState(false);
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [emiOpen,setEmiOpen]=useState(false);
+  const [probeOpen, setProbeOpen] = useState(false);
+  const probeFeed = useRef<((bins: Float32Array, sample: number, gainDb?: number) => void) | null>(null);
   const [txMounted, setTxMounted] = useState(false);
   const receiverShell = useRef<HTMLDivElement>(null);
   const txTab = useRef<HTMLButtonElement>(null);
@@ -227,12 +241,34 @@ export default function App(): JSX.Element {
   const patchEsp = useCallback((patch: Partial<EspSdrControl>) => setEspControl(c => normalizeEspSdr({ ...c, ...patch })), []);
   const onEspEvent = useCallback((event: EspSdrEvent) => {
     if (event.kind === 'device') setEspDevice(c => ({ ...c, [event.command]: event.reply }));
+    if (event.kind === 'applied' && event.command === 'E') setEspDevice(c => ({ ...c, appliedTune: event.reply }));
     if (event.kind === 'telemetry') setEspTelemetry(c => ({ ...c, [event.command]: event.reply }));
   }, []);
   const [starting, setStarting] = useState(false);
   const espIq = source === 'esp-sdr' && espControl.mode === 'iq';
   const espZephyr = espControl.port === 'WINUSB';
-  const selectedFile: File | null = null;
+  const [selectedFile, setFile] = useState<File | null>(null);
+  const audioSource = source !== 'esp-sdr' && source !== 'rsp1';
+  const externalAudio = source==='microphone'||source==='file';
+  const [profile,setProfile]=useState<Profile>('general');
+  const [channel,setChannel]=useState<Channel>('mix');
+  const [meterMs,setMeterMs]=useState(125);
+  const [removeDc,setRemoveDc]=useState(true);
+  const [trackInfo,setTrackInfo]=useState<MediaTrackSettings>();
+  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
+  const [deviceId, setDeviceId] = useState('');
+  const [processing, setProcessing] = useState('');
+  const meterText = useRef<HTMLOutputElement>(null);
+  const refreshInputs = useCallback(async () => {
+    const devices = await navigator.mediaDevices?.enumerateDevices().catch(() => []);
+    setInputs(devices?.filter(d => d.kind === 'audioinput' && d.deviceId) ?? []);
+  }, []);
+  useEffect(() => {
+    if (source !== 'microphone') return;
+    void refreshInputs();
+    navigator.mediaDevices?.addEventListener('devicechange', refreshInputs);
+    return () => navigator.mediaDevices?.removeEventListener('devicechange', refreshInputs);
+  }, [source, refreshInputs]);
   const [rsp1Hardware, setRsp1Hardware] = useState<Rsp1HardwareControl>({
     centerFrequencyHz: 100_000_000,
     sampleRate: 2_000_000,
@@ -266,18 +302,31 @@ export default function App(): JSX.Element {
   const [paused, setPaused] = useState(false);
   const [freeze, setFreeze] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [discovering,setDiscovering] = useState(false);
+  async function discoverInputs(){
+    setDiscovering(true);
+    setError(null);
+    try {
+      if(!navigator.mediaDevices?.getUserMedia) throw Error('Audio input requires HTTPS or localhost.');
+      const access=await navigator.mediaDevices.getUserMedia({audio:true});
+      try { await refreshInputs(); }
+      finally { access.getTracks().forEach(track=>track.stop()); }
+    } catch(e) {
+      setError(e instanceof Error ? e.message : 'Cannot list audio inputs.');
+    } finally { setDiscovering(false); }
+  }
 
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [frequencyScale, setFrequencyScale] = useState<FrequencyScale>('linear');
   const [zoomRange, setZoomRange] = useState<[number, number]>([0, 1]);
   // Start at the minimum split so the waterfall receives maximum vertical room.
-  const [spectrumSplitRatio, setSpectrumSplitRatio] = useState(0.14);
+  const [spectrumSplitRatio, setSpectrumSplitRatio] = useState(browser ? 0.36 : 0.14);
 
-  const [fftSize, setFftSize] = useState(INITIAL_FFT_SIZE);
+  const [fftSize, setFftSize] = useState(browser ? 8192 : INITIAL_FFT_SIZE);
   const [windowFunction, setWindowFunction] = useState<WindowFunction>('hann');
 
   const [minDb, setMinDb] = useState(-100);
-  const [maxDb, setMaxDb] = useState(-25);
+  const [maxDb, setMaxDb] = useState(browser ? 0 : -25);
   const gain = 1;
   const [audioVolume, setAudioVolume] = useState(0.8);
   const [audioMuted, setAudioMuted] = useState(false);
@@ -292,7 +341,7 @@ export default function App(): JSX.Element {
   const [droppedWaterfallLines, setDroppedWaterfallLines] = useState(0);
 
   const [palette, setPalette] = useState<PaletteName>('fosphor');
-  const peakHold = true;
+  const [peakHold, setPeakHold] = useState(true);
 
   const [sampleRate, setSampleRate] = useState(0);
   const [fps, setFps] = useState(0);
@@ -306,6 +355,19 @@ export default function App(): JSX.Element {
   const [frequencyEditing, setFrequencyEditing] = useState(false);
   const [frequencyDraft, setFrequencyDraft] = useState('');
   const [frequencyEditError, setFrequencyEditError] = useState<string | null>(null);
+
+  function applyAudioProfile(key:Profile) {
+    const p=profiles[key];
+    setProfile(key); setMeterMs(p.rms); setRemoveDc(true);
+    setFftSize(p.fft); setWindowFunction(p.window);
+    setMinDb(p.floor); setMaxDb(0); setPeakHold(p.hold);
+    setViewMode('split'); setWaterfall3d(false); setFreeze(false);
+    setSpectrumSplitRatio(0.36); setFrequencyScale('linear');
+    setZoomRange([0, p.limit && running ? Math.min(1,2*p.limit/sampleRate) : 1]);
+    setWaterfallBlackPoint(0);setWaterfallWhitePoint(1);setWaterfallGamma(1);
+    analyzerRef.current.clearState();
+    rendererRef.current?.clearWaterfall();
+  }
 
   const effectiveSampleRate = source === 'esp-sdr' ? espDisplayRate(espControl) : source === 'rsp1' ? rsp1Hardware.sampleRate : Math.max(1, sampleRate);
   const availableLnaStates = useMemo(
@@ -322,13 +384,14 @@ export default function App(): JSX.Element {
   const waterfallLinesPerSecond = waterfallTimebase.linesPerSecond;
   const paletteData = useMemo(() => buildPaletteTexture(palette), [palette]);
   const rsp1DspControl = useMemo<Rsp1DspControl>(() => ({
+    measure: probeOpen && source === 'rsp1' && !agcEnabled,
     fftSize,
     windowFunction,
     minDb,
     maxDb,
     frequencyShiftHz: rsp1LoOffsetHz,
     demodulation: rsp1Demodulation
-  }), [fftSize, maxDb, minDb, rsp1Demodulation, rsp1LoOffsetHz, windowFunction]);
+  }), [probeOpen, source, agcEnabled, fftSize, maxDb, minDb, rsp1Demodulation, rsp1LoOffsetHz, windowFunction]);
   const espDspControl = useMemo<Rsp1DspControl>(() => ({
     fftSize: espControl.bins,
     minDb,
@@ -426,29 +489,29 @@ export default function App(): JSX.Element {
     analyzerRef.current.updateConfig({
       fftSize,
       sampleRate: effectiveSampleRate,
-      windowFunction,
+      windowFunction: espIq ? espWindow : windowFunction,
       smoothing: FIXED_SMOOTHING,
       minDb,
       maxDb,
       gain: 1,
       peakHold,
-      dcRemove: rsp1Demodulation.dcRemove,
+      dcRemove: espIq ? espDemodulation.dcRemove : rsp1Demodulation.dcRemove,
       frequencyShiftHz: rsp1LoOffsetHz
     });
     spectrumWorkerRef.current?.updateConfig({
       fftSize,
       sampleRate: effectiveSampleRate,
-      windowFunction,
+      windowFunction: espIq ? espWindow : windowFunction,
       smoothing: FIXED_SMOOTHING,
       minDb,
       maxDb,
       gain: 1,
       peakHold,
-      dcRemove: rsp1Demodulation.dcRemove,
+      dcRemove: espIq ? espDemodulation.dcRemove : rsp1Demodulation.dcRemove,
       frequencyShiftHz: rsp1LoOffsetHz,
       peakDecayPerFrame: 0.003
     });
-  }, [effectiveSampleRate, fftSize, windowFunction, minDb, maxDb, peakHold, rsp1Demodulation.dcRemove, rsp1LoOffsetHz]);
+  }, [espIq, espWindow, espDemodulation.dcRemove, effectiveSampleRate, fftSize, windowFunction, minDb, maxDb, peakHold, rsp1Demodulation.dcRemove, rsp1LoOffsetHz]);
 
   // Waterfall rows are rendered in the current RF coordinate system.  Keeping
   // rows after an LO or rate change falsely draws stationary signals as if they
@@ -555,7 +618,7 @@ export default function App(): JSX.Element {
       if (source === 'esp-sdr') {
         await engine.stop();
         await espSourceRef.current?.disconnect();
-        const esp = new Rsp1Source(() => { setRunning(false); setError('ESP-SDR native connection closed.'); });
+        const esp = new Rsp1Source(() => { setRunning(false); setError('ESP-SDR connection closed.'); });
         esp.onEspEvent = onEspEvent;
         espSourceRef.current = esp;
         await esp.connect({ bridgeUrl: RSP1_BRIDGE_URL, source: 'esp-sdr', esp: espControl },
@@ -576,7 +639,19 @@ export default function App(): JSX.Element {
         hardware: rsp1Hardware,
         demodulation: rsp1Demodulation,
         dsp: rsp1DspControl
-      } : undefined);
+      } : undefined, deviceId, externalAudio ? channel : 'mix');
+      if (source === 'microphone') {
+        void refreshInputs();
+        const s = engine.inputSettings();
+        setTrackInfo(s);
+        setProcessing([s?.autoGainControl && 'AGC', s?.noiseSuppression && 'Noise suppression', s?.echoCancellation && 'Echo cancellation'].filter(Boolean).join(' · '));
+      }
+      if (audioSource) {
+        const limit=profiles[profile].limit;
+        setZoomRange([0,limit?Math.min(1,2*limit/engine.getSampleRate()):1]);
+        rendererRef.current?.clearWaterfall();
+        analyzerRef.current.clearState();
+      }
       engine.setInputGain(gain);
       engine.setRsp1AudioVolume(audioMuted ? 0 : audioVolume);
       engine.setRsp1SquelchDb(squelchDb);
@@ -585,6 +660,7 @@ export default function App(): JSX.Element {
       setRunning(true);
       setPaused(false);
     } catch (caught) {
+      await engine.stop();
       const message = caught instanceof Error ? caught.message : 'Failed to start audio source.';
       setError(message);
       await espSourceRef.current?.disconnect();
@@ -592,7 +668,7 @@ export default function App(): JSX.Element {
     } finally {
       setStarting(false);
     }
-  }, [audioMuted, audioVolume, espControl, espDspControl, gain, onEspEvent, rsp1Demodulation, rsp1DspControl, rsp1Hardware, selectedFile, source, squelchDb]);
+  }, [externalAudio, channel, profile, deviceId, refreshInputs, audioSource, audioMuted, audioVolume, espControl, espDspControl, gain, onEspEvent, rsp1Demodulation, rsp1DspControl, rsp1Hardware, selectedFile, source, squelchDb]);
 
   useEffect(() => {
     if (!running || source !== 'esp-sdr') return;
@@ -644,7 +720,7 @@ export default function App(): JSX.Element {
       const nyquist = sampleRate * 0.5;
       const frequency = source === 'rsp1' || source === 'esp-sdr'
         ? (source === 'esp-sdr' ? espCenterHz(espControl) : rsp1Hardware.centerFrequencyHz) - nyquist + xNorm * sampleRate
-        : xNormToFrequency(xNorm, nyquist, frequencyScale);
+        : xNorm * nyquist;
       const binIndex = source === 'rsp1' || source === 'esp-sdr'
         ? Math.min(displayBinCount - 1, Math.max(0, Math.round(xNorm * (displayBinCount - 1))))
         : frequencyToBinIndex(frequency, sampleRate, displayBinCount);
@@ -670,12 +746,14 @@ export default function App(): JSX.Element {
       if (running && !paused && engine) {
         const schedule = dspScheduleRef.current;
         if (source === 'rsp1' || source === 'esp-sdr') {
-          if (source === 'esp-sdr' || engine.hasNativeRsp1Dsp()) {
+          if ((source === 'esp-sdr' && !browser) || engine.hasNativeRsp1Dsp()) {
             const nativeFrames = source === 'esp-sdr' ? espSourceRef.current?.takeNativeSpectrumFrames() ?? [] : engine.takeNativeRsp1SpectrumFrames();
             for (const frame of nativeFrames) {
               // A just-changed FFT size may race one old output frame. Do not
               // stretch that frame into the new GL geometry.
               if (frame.fftSize !== displayBinCount || (source === 'esp-sdr' && frame.sampleRate !== espDisplayRate(espControl))) continue;
+              if (source === 'rsp1' && frame.sampleRate === effectiveSampleRate && frame.power)
+                probeFeed.current?.(frame.power, frame.endSample, engine.getRsp1GainDb());
               latestNormalizedRef.current = frame.normalized;
               renderer.updateSpectrumBytes(frame.normalized, peakHold ? frame.peaks : null);
               if (!freeze && !waterfallSweepHeld) {
@@ -691,7 +769,8 @@ export default function App(): JSX.Element {
               schedule.renderDirty = true;
             }
           } else {
-            const sampleWindow = engine.getIqSampleWindow();
+            const usb = source === 'esp-sdr' ? espSourceRef.current : null;
+            const sampleWindow = usb ? usb.getSampleWindow() : engine.getIqSampleWindow();
             const worker = spectrumWorkerRef.current;
             const availableSlots = worker?.getAvailableSlots() ?? 0;
             if (sampleWindow && worker && availableSlots > 0) {
@@ -700,7 +779,7 @@ export default function App(): JSX.Element {
                 setDroppedWaterfallLines((value) => value + plan.droppedLines);
               }
               for (const plannedFrame of plan.frames) {
-                const frame = engine.getIqFrameEndingAt(fftSize, plannedFrame.endSample);
+                const frame = usb ? usb.getFrameEndingAt(fftSize, plannedFrame.endSample) : engine.getIqFrameEndingAt(fftSize, plannedFrame.endSample);
                 if (!frame) continue;
                 worker.analyze(frame, {
                   endSample: plannedFrame.endSample,
@@ -714,9 +793,17 @@ export default function App(): JSX.Element {
           const intervalMs = 1000 / waterfallLinesPerSecond;
           if (schedule.lastFallbackAnalysisAt === 0 || time - schedule.lastFallbackAnalysisAt >= intervalMs) {
             schedule.lastFallbackAnalysisAt = time;
-            const frame = engine.getLatestFrame(fftSize);
+            const meterSamples=Math.min(32768, Math.round(sampleRate * meterMs/1000));
+            const frame = engine.getLatestFrame(Math.max(fftSize,meterSamples));
             if (frame) {
+              const {peak,rms,fullScale}=audioLevels(frame,meterSamples,removeDc);
               const analyzed = analyzerRef.current.analyze(frame);
+              if (meterText.current) {
+                const bin=dominantBin(analyzed.dbfs,zoomRange,minDb);
+                const db = (x:number) => x ? (20*Math.log10(x)).toFixed(1) : '−∞';
+                const tone = bin > 0 ? (bin*sampleRate/fftSize).toFixed(1)+' Hz' : '—';
+                meterText.current.textContent = 'Peak '+db(peak)+' dBFS   ·   RMS '+db(rms)+' dBFS   ·   Top bin '+tone+(fullScale?'   ·   FULL SCALE':'');
+              }
               latestNormalizedRef.current = analyzed.normalized;
               renderer.updateSpectrum(analyzed.normalized, peakHold ? analyzed.peakNormalized : null);
               if (!freeze && !waterfallSweepHeld) renderer.appendWaterfallRow(analyzed.normalized);
@@ -764,7 +851,7 @@ export default function App(): JSX.Element {
 
   useEffect(() => {
     dspScheduleRef.current.renderDirty = true;
-  }, [frequencyScale, persistence, sampleRate, spectrumSplitRatio, viewMode, waterfall3d, waterfallBlackPoint, waterfallGamma, waterfallWhitePoint, zoomRange]);
+  }, [frequencyScale, peakHold, persistence, sampleRate, spectrumSplitRatio, viewMode, waterfall3d, waterfallBlackPoint, waterfallGamma, waterfallWhitePoint, zoomRange]);
 
   useEffect(() => () => {
     if (centerFrequencyRafRef.current !== null) window.cancelAnimationFrame(centerFrequencyRafRef.current);
@@ -918,7 +1005,9 @@ export default function App(): JSX.Element {
   }, []);
 
   const receiverStatus = source === 'esp-sdr'
-    ? { label: running ? `ESP-SDR ${espControl.port}` : error ? 'ESP-SDR unavailable' : 'ESP-SDR stopped', tone: running ? 'live' : error ? 'error' : 'neutral' }
+    ? { label: running ? `ESP-SDR ${browser?'WebUSB':espControl.port}` : error ? 'ESP-SDR unavailable' : 'ESP-SDR stopped', tone: running ? 'live' : error ? 'error' : 'neutral' }
+    : source === 'microphone' || source === 'file'
+    ? { label: running ? 'Audio live' : error ? 'Audio unavailable' : 'Audio ready', tone: running ? 'live' : error ? 'error' : 'neutral' }
     : source !== 'rsp1'
     ? { label: 'Simulation', tone: 'neutral' }
     : running
@@ -932,8 +1021,8 @@ export default function App(): JSX.Element {
     requestAnimationFrame(() => txTab.current?.focus());
   }, []);
   useEffect(() => {
-    if (receiverShell.current) receiverShell.current.inert = txOpen;
-  }, [txOpen]);
+    if (receiverShell.current) receiverShell.current.inert = txOpen || monitorOpen || emiOpen;
+  }, [txOpen, monitorOpen, emiOpen]);
 
   const captureForTxLab = useCallback(async (rate: number): Promise<Float32Array> => {
     const session = espSourceRef.current;
@@ -970,13 +1059,28 @@ export default function App(): JSX.Element {
         </div>
         <label className="header-source-select">
           <span>Source</span>
-          <select value={source} disabled={running || starting} onChange={(event) => {
+          <select value={source} disabled={running || starting || discovering} onChange={(event) => {
             const next = event.target.value as AudioSourceKind;
             setSource(next);
+            setProbeOpen(false); setTrackInfo(undefined); setChannel('mix');
+            setWaterfall3d(false);setFreeze(false);setProcessing('');
+            setSettingsOpen(next==='rsp1' && window.innerWidth>=1100);
+            setCursorFrequency(null);setCursorLevel(null);
+            latestNormalizedRef.current=null;
+            rendererRef.current?.clearWaterfall();
+            if(next==='rsp1'||next==='esp-sdr'){
+              setSpectrumSplitRatio(0.14);setWindowFunction('hann');setPeakHold(true);
+              setWaterfallBlackPoint(0.02);setWaterfallWhitePoint(0.9);setWaterfallGamma(0.78);
+            }
+            setError(null);
+            setSampleRate(0);
+            if (next !== 'esp-sdr' && next !== 'rsp1') {
+              applyAudioProfile(next==='sine'||next==='multitone'?'tone':'general');
+            }
             setFrequencyEditing(false);
             if (next === 'esp-sdr') { setFrequencyScale('linear'); setViewMode('split'); setFftSize(espControl.bins); setMinDb(-100); setMaxDb(-25); setSettingsOpen(true); }
             if (next === 'rsp1') {
-              if (source === 'esp-sdr') setFftSize(INITIAL_FFT_SIZE);
+              setFftSize(INITIAL_FFT_SIZE);
               setFrequencyScale('linear');
               setViewMode('split');
               setMinDb(-80);
@@ -985,9 +1089,10 @@ export default function App(): JSX.Element {
             }
             setZoomRange([0, 1]);
           }}>
-            <option value="rsp1">SDRplay RSP1</option>
-            <option value="esp-sdr">ESP-SDR · native USB</option>
-            <option value="microphone">Microphone</option>
+            {localBackend && <option value="rsp1">SDRplay RSP1</option>}
+            <option value="esp-sdr">{browser ? 'ESP-SDR · WebUSB' : 'ESP-SDR · native USB'}</option>
+            <option value="microphone">Audio input</option>
+            <option value="file">Audio file</option>
             <option value="sine">Sine</option>
             <option value="multitone">Multi-Tone</option>
             <option value="sweep">Sweep</option>
@@ -995,7 +1100,7 @@ export default function App(): JSX.Element {
             <option value="pinkNoise">Pink Noise</option>
           </select>
         </label>
-        {source !== 'esp-sdr' && <div className="header-hardware-controls" aria-label="RSP1 receiver controls">
+        {source === 'rsp1' && <div className="header-hardware-controls" aria-label="RSP1 receiver controls">
           <label>
             <span>Rate</span>
             <select value={rsp1Hardware.sampleRate} onChange={(event) => patchRsp1Hardware({ sampleRate: Number(event.target.value) })} disabled={source !== 'rsp1'}>
@@ -1027,13 +1132,28 @@ export default function App(): JSX.Element {
             onChange={event => patchEsp(event.target.value === 'zephyr'
               ? { port: 'WINUSB', sampleRate: 125000, mode: 'iq', bins: 2048 }
               : { ...ESP_DEFAULT, mhz: espControl.mhz, gainIndex: espControl.gainIndex })}>
-            <option value="zephyr">Zephyr · WinUSB</option><option value="serial">Legacy · USB serial</option>
+            <option value="zephyr">{browser?'Zephyr · WebUSB':'Zephyr · WinUSB'}</option>{!browser && <option value="serial">Legacy · USB serial</option>}
           </select></label>
           {!espZephyr && <label><span>USB port</span><input aria-label="ESP-SDR COM port" value={espControl.port} disabled={running || starting} onChange={(event) => setEspControl((c) => ({ ...c, port: event.target.value.toUpperCase() }))} /></label>}
-          <label><span>{espZephyr ? 'USB I/Q rate' : 'ADC rate'}</span><select value={espControl.sampleRate} onChange={(event) => patchEsp({ sampleRate: Number(event.target.value) })}>{(espZephyr ? ESP_ZEPHYR_RATES : [16000000, 40000000, 80000000]).map((rate) => <option key={rate} value={rate}>{espZephyr ? `${rate / 1000} kS/s` : `${rate / 1000000} MS/s`}</option>)}</select></label>
-          <label><span>RF gain index</span><select value={espControl.gainIndex} onChange={(event) => patchEsp({ gainIndex: Number(event.target.value) })}><option value={-1}>Hardware AGC</option>{Array.from({ length: 83 }, (_, index) => <option key={index} value={index}>Index {index}</option>)}</select></label>
+          <label><span>{espZephyr ? 'USB I/Q rate' : 'ADC rate'}</span><select disabled={browser && (starting||running)} value={espControl.sampleRate} onChange={(event) => patchEsp({ sampleRate: Number(event.target.value) })}>{(espZephyr ? ESP_ZEPHYR_RATES : [16000000, 40000000, 80000000]).map((rate) => <option key={rate} value={rate}>{espZephyr ? `${rate / 1000} kS/s` : `${rate / 1000000} MS/s`}</option>)}</select></label>
+          <label><span>RF gain index</span><select disabled={browser && (starting||running)} value={espControl.gainIndex} onChange={(event) => patchEsp({ gainIndex: Number(event.target.value) })}><option value={-1}>Hardware AGC</option>{Array.from({ length: 83 }, (_, index) => <option key={index} value={index}>Index {index}</option>)}</select></label>
         </div>}
-        {source === 'esp-sdr' ? <div className="header-frequency esp-frequency"><label className="header-frequency-label" htmlFor="esp-frequency">ESP-SDR center · MHz</label><input id="esp-frequency" className="header-frequency-input" type="number" min={100} max={6000} step={1} value={espControl.mhz} onChange={(event) => { const mhz = Number(event.target.value); if (Number.isInteger(mhz) && mhz >= 100 && mhz <= 6000) setEspControl((c) => ({ ...c, mhz })); }} /><span className="header-frequency-hint">ESP32-S3 · 2.4 GHz RF · 1 MHz tuning · PLL lock outside band not guaranteed</span></div> : <div className="header-frequency-tune">
+        {audioSource ? <div className="audio-device">
+          {source === 'microphone' ? <><label>Local input
+            <select disabled={running || starting || discovering} value={deviceId} onChange={e=>{setDeviceId(e.target.value); setChannel('mix'); setError(null); applyAudioProfile('general');}}>
+              <option value="">System default</option>
+              {inputs.map((d,i)=><option key={d.deviceId} value={d.deviceId}>{d.label || 'Input '+(i+1)}</option>)}
+            </select></label>
+            {!running && !inputs.some(d=>d.label) && <button type="button" disabled={starting||discovering} onClick={()=>void discoverInputs()}>{discovering?'Checking…':'Show devices'}</button>}
+          </> : source === 'file' ? <label>Local file · loop
+              <input type="file" accept="audio/*" disabled={running || starting} onChange={e=>setFile(e.target.files?.[0] ?? null)} /></label> : <strong>Test signal</strong>}
+          {externalAudio && <label>Channel
+            <select aria-label="Channel" value={channel} disabled={running || starting} onChange={e=>setChannel(e.target.value as Channel)}>
+              <option value="mix">Mono mix</option><option value="left">Left / 1</option><option value="right">Right / 2</option>
+            </select>
+          </label>}
+          <span>{running ? Math.round(zoomRange[0]*sampleRate/2)+' – '+Math.round(zoomRange[1]*sampleRate/2)+' Hz · '+(sampleRate/fftSize).toFixed(2)+' Hz/bin' : 'Local analysis · no upload'}</span>
+        </div> : source === 'esp-sdr' ? <div className="header-frequency esp-frequency"><label className="header-frequency-label" htmlFor="esp-frequency">ESP-SDR center · MHz</label><input id="esp-frequency" className="header-frequency-input" type="number" min={100} max={6000} step={1} disabled={browser && (starting||running)} value={espControl.mhz} onChange={(event) => { const mhz = Number(event.target.value); if (Number.isInteger(mhz) && mhz >= 100 && mhz <= 6000) setEspControl((c) => ({ ...c, mhz })); }} /><span className="header-frequency-hint">ESP32-S3 · 2.4 GHz RF · 1 MHz tuning · PLL lock outside band not guaranteed</span></div> : <div className="header-frequency-tune">
           <button type="button" onClick={() => tuneBy(-quickTuningStepHz)} disabled={source !== 'rsp1'} aria-label={`Tune down ${quickTuningStepHz} Hz`}>−{quickTuningStepHz / 1000}k</button>
           {frequencyEditing ? (
             <div className="header-frequency frequency-editing">
@@ -1084,19 +1204,30 @@ export default function App(): JSX.Element {
           <button type="button" onClick={() => tuneBy(quickTuningStepHz)} disabled={source !== 'rsp1'} aria-label={`Tune up ${quickTuningStepHz} Hz`}>+{quickTuningStepHz / 1000}k</button>
         </div>}
         <div className="header-actions">
-          <button className="settings-toggle" type="button" aria-controls="advanced-sidebar" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}><span aria-hidden="true">⚙</span>Advanced</button>
-          <button className="header-start" onClick={() => void handleStart()} disabled={running || starting}>{starting ? 'Connecting…' : 'Start'}</button>
+          <button className="settings-toggle" type="button" aria-controls="advanced-sidebar" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}><span aria-hidden="true">⚙</span>Settings</button>
+          <button className="header-start" onClick={() => void handleStart()} disabled={running || starting || discovering || (source==='file' && !selectedFile)}>{starting ? 'Connecting…' : 'Start'}</button>
           <button className="header-stop" onClick={() => void handleStop()} disabled={!running}>Stop</button>
         </div>
       </header>
 
-      <section className="operator-strip" aria-label={source === 'esp-sdr' ? 'ESP-SDR spectrum controls' : 'Receiver operator controls'}>
+      <section className="operator-strip" aria-label={audioSource ? 'Audio measurements' : source === 'esp-sdr' ? 'ESP-SDR spectrum controls' : 'Receiver operator controls'}>
         {source === 'esp-sdr' && <>
-          <label><span>Signal path</span><select aria-label="ESP signal path" value={espControl.mode ?? 'spectrum'} disabled={espZephyr || running || starting} onChange={e => patchEsp({ mode: e.target.value as 'spectrum' | 'iq' })}><option value="spectrum">ESP FFT · wideband</option><option value="iq">Native IQ DSP + audio</option></select></label>
-          <label><span>{espIq ? 'Native FFT' : 'On-device FFT'}</span><select aria-label="ESP FFT bins" value={espControl.bins} onChange={e => patchEsp({ bins: Number(e.target.value) })}>{(espIq ? [1024,2048,4096,8192,16384,32768].filter(n => espControl.durationMs === 0 || n <= effectiveSampleRate * (espControl.durationMs ?? 500) / 1000) : [256,512,1024,2048]).map(n => <option key={n} value={n}>{n} bins</option>)}</select></label>
+          <label><span>Signal path</span><select aria-label="ESP signal path" value={espControl.mode ?? 'spectrum'} disabled={espZephyr || running || starting} onChange={e => patchEsp({ mode: e.target.value as 'spectrum' | 'iq' })}><option value="spectrum">ESP FFT · wideband</option><option value="iq">{browser?'WebUSB IQ + audio':'Native IQ DSP + audio'}</option></select></label>
+          <label><span>{espIq ? (browser ? 'Browser FFT' : 'Native FFT') : 'On-device FFT'}</span><select aria-label="ESP FFT bins" value={espControl.bins} onChange={e => patchEsp({ bins: Number(e.target.value) })}>{(espIq ? [1024,2048,4096,8192,16384,32768].filter(n => espControl.durationMs === 0 || n <= effectiveSampleRate * (espControl.durationMs ?? 500) / 1000) : [256,512,1024,2048]).map(n => <option key={n} value={n}>{n} bins</option>)}</select></label>
           {!espIq && <span>Hann · {espControl.detector === 1 ? 'max' : 'mean'} · {espControl.durationMs === 0 ? 'continuous · interruptions on control changes' : `${espControl.durationMs ?? 500} ms runs · gaps at boundaries`}</span>}
         </>}
-        {(source !== 'esp-sdr' || espIq) && <>
+        {audioSource && <>
+          <label>Profile<select value={profile} onChange={e=>applyAudioProfile(e.target.value as Profile)}>{Object.entries(profiles).map(([k,p])=><option key={k} value={k}>{p.label}</option>)}</select></label>
+          <label>FFT<select value={fftSize} onChange={e=>setFftSize(+e.target.value)}>{[1024,2048,4096,8192,16384,32768].map(n=><option key={n}>{n}</option>)}</select></label>
+          <label>Meter<select value={meterMs} onChange={e=>setMeterMs(+e.target.value)}>
+            {[20,50,125,250,500].map(ms=><option key={ms} value={ms}>{ms} ms</option>)}
+          </select></label>
+          <label className="audio-dc"><input type="checkbox" checked={removeDc} onChange={e=>{setRemoveDc(e.target.checked);analyzerRef.current.clearState();rendererRef.current?.clearWaterfall();}}/>Remove DC</label>
+          {running ? <output ref={meterText} className="audio-reading" aria-live="off"/> :
+            <span>{source==='microphone' ? 'Start with selected input' : source==='file' && !selectedFile ? 'Choose an audio file above' : 'Press Start to analyse'}</span>}
+          {running && source==='microphone' && processing && <span role="alert">Active: {processing}</span>}
+        </>}
+        {(source === 'rsp1' || espIq) && <>
         <label>
           <span>Demod</span>
           <select value={activeDemodulation.mode} onChange={(event) => setQuickDemodulation(event.target.value as DemodulationMode)} disabled={source !== 'rsp1' && !espIq}>
@@ -1116,16 +1247,46 @@ export default function App(): JSX.Element {
           </select>
         </label>}
         </>}
+        {source === 'rsp1' && <button type="button" className="tx-tab-button" aria-pressed={probeOpen} onClick={() => {setProbeOpen(!probeOpen); setSettingsOpen(true); if (!probeOpen) {setViewMode("split"); setFrequencyScale("linear");}}}>Near field</button>}
+        {localBackend && source==='rsp1' && <button type="button" className="tx-tab-button" onClick={()=>setEmiOpen(true)}>EMI Comparison</button>}
+        {!browser && source==='esp-sdr' && <><button type="button" className="tx-tab-button" aria-controls="channel-monitor" aria-expanded={monitorOpen}
+          onClick={() => setMonitorOpen(true)}>Channel Monitor</button>
         <button className="tx-tab-button" id="tx-tab" ref={txTab} type="button" aria-controls="tx-panel" aria-expanded={txOpen}
-          onClick={() => { setTxMounted(true); setTxOpen(true); }}>TX Lab</button>
+          onClick={() => { setTxMounted(true); setTxOpen(true); }}>TX Lab</button></>}
       </section>
 
-      {settingsOpen && <aside id="advanced-sidebar" className="settings-sidebar" aria-label="Advanced receiver and display settings">
-        <div className="sidebar-heading"><span>Advanced</span><button type="button" aria-label="Close advanced settings" onClick={() => setSettingsOpen(false)}>×</button></div>
+      {(settingsOpen || (probeOpen && source === "rsp1")) && <aside style={settingsOpen ? undefined : {display:"none"}} id="advanced-sidebar" className="settings-sidebar" aria-label="Advanced receiver and display settings">
+        <div className="sidebar-heading"><span>{source==='microphone'?'Audio input':source==='file'?'Audio file':audioSource?'Test signal':source==='rsp1'?'RSP1 settings':'ESP-SDR settings'}</span><button type="button" aria-label="Close advanced settings" onClick={() => setSettingsOpen(false)}>×</button></div>
+    {probeOpen && source === 'rsp1' && <div><Suspense fallback="Loading…">
+      <NearField key={JSON.stringify([rsp1Hardware,fftSize,windowFunction,rsp1Demodulation.dcRemove,running,paused])} feed={probeFeed} zoom={zoomRange} split={viewMode==="split"?spectrumSplitRatio:viewMode==="spectrum"?1:0}
+        ready={running && !paused && !agcEnabled} center={rsp1Hardware.centerFrequencyHz} rate={effectiveSampleRate}
+        low={minDb} high={maxDb} size={fftSize} windowType={windowFunction} sizes={FFT_OPTIONS} resize={setFftSize}
+        gain={rsp1Hardware.gainReductionDb} lna={rsp1Hardware.lnaState ?? 0}
+        excluded={rsp1Demodulation.dcRemove ? rsp1LoOffsetHz : null} close={() => setProbeOpen(false)} />
+    </Suspense></div>}
+        {audioSource && <section className="settings-section">
+          <h2>{externalAudio?'Audio measurement':'Signal analysis'}</h2>
+          {running && sampleRate*meterMs>32768000 && <p className="settings-note">Limited to {(32768000/sampleRate).toFixed(1)} ms by the capture buffer.</p>}
+          <label><span>Frequency axis</span><select value={frequencyScale} onChange={e=>setFrequencyScale(e.target.value as FrequencyScale)}>
+            <option value="linear">Linear</option><option value="log">Logarithmic</option>
+          </select></label>
+          <div className="settings-derived"><span>Analysis rate</span><strong>{running?sampleRate+' Hz':'On start'}</strong></div>
+          {running && <div className="settings-derived"><span>FFT duration</span><strong>{(1000*fftSize/sampleRate).toFixed(1)} ms</strong></div>}
+          {source==='microphone' && <>
+            <p className="settings-note">Requests unprocessed audio. Stop to change input or channel.</p>
+            {running && <>
+              <div className="settings-derived"><span>Input track</span><strong>{trackInfo?.sampleRate??'—'} Hz · {trackInfo?.channelCount??'—'} ch</strong></div>
+              {(['autoGainControl','echoCancellation','noiseSuppression'] as const).map((key,i)=>
+                <div className="settings-derived" key={key}><span>{['Auto gain','Echo cancellation','Noise suppression'][i]}</span><strong>{trackInfo?.[key]===undefined?'Unknown':trackInfo[key]?'On':'Off'}</strong></div>)}
+            </>}
+          </>}
+          {source==='file' && <p className="settings-note">Looping local file · playback muted</p>}
+          <button type="button" className="waterfall3d-reset" onClick={()=>applyAudioProfile(profile)}>Restore profile defaults</button>
+        </section>}
         {source === 'esp-sdr' && (espZephyr ? <section className="settings-section">
           <h2>Zephyr · native USB</h2>
           <p className="settings-note">This transport uses the selected live I/Q rate, not the internal ADC rate. The legacy SRAM and PSRAM recording commands are not exposed by osmosdr.</p>
-          <label><span>Analog bandwidth</span><select value={espControl.bandwidthMhz ?? 0} onChange={e => patchEsp({ bandwidthMhz: Number(e.target.value) })}>
+          <label><span>Analog bandwidth</span><select disabled={browser && (starting||running)} value={espControl.bandwidthMhz ?? 0} onChange={e => patchEsp({ bandwidthMhz: Number(e.target.value) })}>
             <option value={0}>Automatic</option>
             {[13, 20, 30, 40, 50, 60, 69].map(mhz => <option key={mhz} value={mhz}>{mhz} MHz</option>)}
           </select></label>
@@ -1133,7 +1294,7 @@ export default function App(): JSX.Element {
           <EspHighSpeedCapture port={espControl.port} mhz={espControl.mhz} running={running || starting} />
           <EspSdrSettings control={espControl} patch={patchEsp} connected={running} device={espDevice} telemetry={espTelemetry} request={command => espSourceRef.current?.requestEspCommand(command) ?? Promise.reject(new Error('Connect ESP-SDR first.'))} />
         </>)}
-        {source !== 'esp-sdr' && <section className="settings-section">
+        {source === 'rsp1' && <section className="settings-section">
           <h2>Receiver hardware</h2>
           <div className="settings-derived"><span>Connection</span><strong>{receiverStatus.label}</strong></div>
           <div className="settings-derived"><span>Device</span><strong>{rsp1HardwareVersion === 255 ? 'RSP1A' : rsp1HardwareVersion > 0 ? `RSP1 hw=${rsp1HardwareVersion}` : running ? 'Detecting…' : 'Checked on Start'}</strong></div>
@@ -1164,14 +1325,25 @@ export default function App(): JSX.Element {
           </details>}
         </section>}
         <section className="settings-section">
-          <h2>Display processing</h2>
-          {source !== 'esp-sdr' && <><label><span>FFT</span><select value={fftSize} onChange={(event) => setFftSize(Number(event.target.value))}>{FFT_OPTIONS.map((size) => <option key={size} value={size}>{size / 1024}k</option>)}</select></label>
+          <h2>{audioSource?'Spectrum · dBFS':'Display processing'}</h2>
+          {source !== 'esp-sdr' && <>{!audioSource && <label><span>FFT</span><select value={fftSize} onChange={(event) => setFftSize(Number(event.target.value))}>{FFT_OPTIONS.filter(n=>!audioSource || n<=32768).map((size) => <option key={size} value={size}>{size / 1024}k</option>)}</select></label>}
           <label><span>Window</span><select value={windowFunction} onChange={(event) => setWindowFunction(event.target.value as WindowFunction)}>{WINDOW_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label></>}
-          <label><span>Spectrum scale</span><select value={selectedLevelPreset(minDb, maxDb)} onChange={(event) => { const preset = RSP1_LEVEL_PRESETS.find((item) => item.label === event.target.value); if (preset) { setMinDb(preset.minDb); setMaxDb(preset.maxDb); } }}>{RSP1_LEVEL_PRESETS.map((preset) => <option key={preset.label} value={preset.label}>{preset.label === 'Weak' ? 'Weak signals' : preset.label === 'Strong' ? 'Strong signals' : 'Normal · default'}</option>)}</select></label>
-          {espIq && <><label><span>Native FFT window</span><select value={espWindow} onChange={e => setEspWindow(e.target.value as WindowFunction)}>{WINDOW_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select></label><label className="settings-check"><input type="checkbox" checked={espDemodulation.dcRemove} onChange={e => setEspDemodulation(c => ({ ...c, dcRemove: e.target.checked }))} /><span>Native DSP DC blocker</span></label></>}
+          {source==='rsp1' && <label><span>Spectrum scale</span><select value={selectedLevelPreset(minDb, maxDb)} onChange={(event) => { const preset = RSP1_LEVEL_PRESETS.find((item) => item.label === event.target.value); if (preset) { setMinDb(preset.minDb); setMaxDb(preset.maxDb); } }}>{RSP1_LEVEL_PRESETS.map((preset) => <option key={preset.label} value={preset.label}>{preset.label === 'Weak' ? 'Weak signals' : preset.label === 'Strong' ? 'Strong signals' : 'Normal · default'}</option>)}<option value="Custom" disabled>Custom</option></select></label>}
+          <label><span>Display floor · {minDb} dB</span><input type="range" min={-160} max={maxDb - 5} step={1} value={minDb} onChange={event => setMinDb(event.target.valueAsNumber)} /></label>
+          <label><span>Reference level · {maxDb} dB</span><input type="range" min={minDb + 5} max={0} step={1} value={maxDb} onChange={event => setMaxDb(event.target.valueAsNumber)} /></label>
+          <p className="settings-note">{audioSource ? 'Digital mono levels · dBFS, not calibrated SPL. The browser may resample the input.' : 'Display scale only. Adjust receiver gain in the header.'}</p>
+          <label className="settings-check"><input type="checkbox" checked={peakHold} onChange={event => setPeakHold(event.target.checked)} /><span>Peak hold</span></label>
+          {espIq && <><label><span>FFT window</span><select value={espWindow} onChange={e => setEspWindow(e.target.value as WindowFunction)}>{WINDOW_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select></label><label className="settings-check"><input type="checkbox" checked={espDemodulation.dcRemove} onChange={e => setEspDemodulation(c => ({ ...c, dcRemove: e.target.checked }))} /><span>DSP DC blocker</span></label></>}
         </section>
         <section className="settings-section">
           <h2>Waterfall</h2>
+          <label><span>View</span><select value={viewMode} onChange={event => {
+            const view = event.target.value as ViewMode;
+            setViewMode(view);
+            if (view !== 'waterfall') setWaterfall3d(false);
+          }}><option value="split">Spectrum + waterfall</option><option value="spectrum">Spectrum only</option><option value="waterfall">Waterfall only</option></select></label>
+          <label className="settings-check"><input type="checkbox" checked={freeze} onChange={event => setFreeze(event.target.checked)} /><span>Freeze waterfall</span></label>
+          <button type="button" className="waterfall3d-reset" onClick={() => setZoomRange([0, 1])}>Reset frequency zoom</button>
           <label><span>Palette</span><select value={palette} onChange={(event) => setPalette(event.target.value as PaletteName)}>{PALETTE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
           <label className="settings-check"><input type="checkbox" checked={waterfall3d} onChange={(event) => { const enabled = event.target.checked; setWaterfall3d(enabled); if (enabled) setViewMode('waterfall'); dspScheduleRef.current.renderDirty = true; }} /><span>3D terrain waterfall</span></label>
           {waterfall3d && <>
@@ -1183,6 +1355,12 @@ export default function App(): JSX.Element {
           <p className="settings-note">A 512 × 192 GPU surface uses the full {displayBinCount.toLocaleString('en-US')}-bin native texture: frequency = X, RF level = height, history = depth. It changes no RF or DSP settings.</p>
           <div className="settings-level-preset"><span>Waterfall contrast</span><div><button type="button" onClick={() => { setWaterfallBlackPoint(0.0); setWaterfallWhitePoint(1.0); setWaterfallGamma(1.0); }}>Linear</button><button type="button" onClick={() => { setWaterfallBlackPoint(0.02); setWaterfallWhitePoint(0.9); setWaterfallGamma(0.78); }}>Normal</button><button type="button" onClick={() => { setWaterfallBlackPoint(0.0); setWaterfallWhitePoint(0.72); setWaterfallGamma(0.62); }}>Weak</button></div></div>
           <details className="advanced-group">
+            <summary>Manual waterfall contrast</summary>
+            <label><span>Black point · {Math.round(waterfallBlackPoint * 100)}%</span><input type="range" min={0} max={Math.round(waterfallWhitePoint * 100) - 5} step={1} value={Math.round(waterfallBlackPoint * 100)} onChange={event => setWaterfallBlackPoint(event.target.valueAsNumber / 100)} /></label>
+            <label><span>White point · {Math.round(waterfallWhitePoint * 100)}%</span><input type="range" min={Math.round(waterfallBlackPoint * 100) + 5} max={100} step={1} value={Math.round(waterfallWhitePoint * 100)} onChange={event => setWaterfallWhitePoint(event.target.valueAsNumber / 100)} /></label>
+            <label><span>Gamma · {waterfallGamma.toFixed(2)}</span><input type="range" min={0.25} max={2.5} step={0.01} value={waterfallGamma} onChange={event => setWaterfallGamma(event.target.valueAsNumber)} /></label>
+          </details>
+          <details className="advanced-group">
             <summary>Timing & diagnostics</summary>
             <div className="settings-derived"><span>Realtime display rate</span><strong>{waterfallLinesPerSecond.toFixed(2)} lines/s</strong></div>
             <dl className="timebase-readout">
@@ -1193,18 +1371,34 @@ export default function App(): JSX.Element {
               <div><dt>Bin width</dt><dd>{waterfallTimebase.binWidthHz.toFixed(2)} Hz</dd></div>
               <div><dt>Display bins</dt><dd>{displayBinCount.toLocaleString('en-US')} · {source === 'rsp1' || source === 'esp-sdr' ? 'complex IQ' : 'real one-sided'}</dd></div>
               <div><dt>History</dt><dd>{waterfallGeometry.historySeconds.toFixed(1)} s / {waterfallGeometry.rows} rows</dd></div>
-              <div><dt>GPU IQ map</dt><dd>{(waterfallGeometry.textureBytes / 1048576).toFixed(1)} MiB</dd></div>
-              <div><dt>Data-gap rows</dt><dd>{droppedWaterfallLines}</dd></div>
-              <div><dt>Missing time</dt><dd>{(droppedWaterfallLines / waterfallLinesPerSecond).toFixed(3)} s</dd></div>
+              {!audioSource && <><div><dt>Data-gap rows</dt><dd>{droppedWaterfallLines}</dd></div>
+              <div><dt>Missing time</dt><dd>{(droppedWaterfallLines / waterfallLinesPerSecond).toFixed(3)} s</dd></div></>}
             </dl>
           </details>
         </section>
-        {(source !== 'esp-sdr' || espIq) && <section className="settings-section">
+        {(source === 'rsp1' || espIq) && <section className="settings-section">
           <h2>Audio</h2>
+          {(source === 'rsp1' || espIq) && <label><span>Demodulation offset · Hz</span><input type="number" step={100} value={activeDemodulation.offsetHz} onChange={event => {
+            const offset = event.target.valueAsNumber;
+            const limit = Math.max(0, Math.floor((effectiveSampleRate - activeDemodulation.bandwidthHz) / 2));
+            if (Number.isFinite(offset)) setActiveDemodulation(control => ({ ...control, offsetHz: Math.min(limit, Math.max(-limit, Math.round(offset))) }));
+          }} /></label>}
           <label><span>Volume · {Math.round((audioMuted ? 0 : audioVolume) * 100)}%</span><input type="range" min={0} max={1} step={0.01} value={audioVolume} onChange={(event) => setAudioVolume(Number(event.target.value))} /></label>
           <label className="settings-check"><input type="checkbox" checked={audioMuted} onChange={(event) => setAudioMuted(event.target.checked)} /><span>Mute</span></label>
           <label><span>Squelch</span><select value={squelchDb} onChange={(event) => setSquelchDb(Number(event.target.value))}><option value={-120}>Off</option><option value={-70}>−70 dB</option><option value={-60}>−60 dB</option><option value={-50}>−50 dB</option><option value={-40}>−40 dB</option><option value={-30}>−30 dB</option></select></label>
         </section>}
+        {source==='esp-sdr' && !espZephyr && <section className="settings-section">
+          <h2>Bluetooth · live decoder</h2>
+          <BleLive enabled={source === 'esp-sdr' && !espZephyr && running && espDevice['TRANSPORT?']?.startsWith('TRANSPORT USB')}
+            tunedMhz={espDevice.appliedTune === `${espControl.mhz} 0` && !espControl.offsetKhz ? espControl.mhz : null}
+            tune={mhz => patchEsp({ mhz, offsetKhz: 0 })}
+            capture={async () => {
+              const session = espSourceRef.current;
+              if (!session) throw new Error('Start ESP-SDR Legacy RX first.');
+              return (await session.requestEspCommand(BLE_BURST_COMMAND)).payloadHex;
+            }} />
+        </section>}
+        {source==='esp-sdr' && <BleDecoder />}
       </aside>}
 
       <StatsBar
@@ -1236,6 +1430,7 @@ export default function App(): JSX.Element {
           waterfallHistoryRows={waterfallGeometry.rows}
           waterfall3d={waterfall3d}
           onZoomChange={(start, end) => setZoomRange([start, end])}
+          onWheelZoom={(anchor, delta) => setZoomRange(range => zoomFrequencyRange(range, anchor, delta))}
           onSpectrumSplitRatioChange={setSpectrumSplitRatio}
           onTuneFrequency={(frequencyHz) => setRsp1Hardware((control) => ({
             ...control,
@@ -1251,6 +1446,12 @@ export default function App(): JSX.Element {
         />
       </main>
     </div>
+    {emiOpen && <Suspense fallback={<div className="tx-layer">EMI Comparison…</div>}>
+      <EmiComparison close={()=>setEmiOpen(false)} busy={running||starting} url={RSP1_BRIDGE_URL}/>
+    </Suspense>}
+    {monitorOpen && <div className="tx-layer"><Suspense fallback={<div className="tx-loading" role="status">Loading Channel Monitor…</div>}>
+      <ChannelMonitor close={() => setMonitorOpen(false)} rxBusy={running || starting} />
+    </Suspense></div>}
     {txMounted && <div className="tx-layer" hidden={!txOpen}>
       <Suspense fallback={<div className="tx-loading" role="status">Loading TX Lab…</div>}>
         <TxLabPanel receiverPort={source === 'esp-sdr' && running ? espControl.port : null}
